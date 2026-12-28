@@ -1639,7 +1639,7 @@ function viewSettings() {
   h += '</div>';
   h += '<div style="font-size:13px;color:var(--ink-soft);line-height:1.5;margin-bottom:9px">' + d.hint + '</div>';
   h += '<div style="font-size:12px;color:var(--ink-soft);line-height:1.45;margin-bottom:12px">' + d.warn + '</div>';
-  h += '<a class="btn wide" style="display:block;text-align:center;text-decoration:none;margin-bottom:12px" href="' + d.get + '" target="_blank" rel="noopener">Get a free ' + esc(d.label) + ' key ↗</a>';
+  h += '<a class="btn wide" style="display:block;text-align:center;text-decoration:none;color:var(--ink);margin-bottom:12px" href="' + d.get + '" target="_blank" rel="noopener">Get a free ' + esc(d.label) + ' key ↗</a>';
   h += '<div class="stack">';
   h += '<input id="keyin" type="password" autocomplete="off" spellcheck="false" placeholder="' + esc(d.ph) + '  paste your key here" value="' + esc(mask(key)) + '" style="padding:13px 14px;border-radius:12px;border:1px solid var(--line);background:var(--page);font-size:15px;color:var(--ink)" />';
   h += '<div class="row" style="gap:8px"><input id="modelin" type="text" value="' + esc(modelFor(p)) + '" placeholder="' + esc(d.model) + '" style="flex:1;min-width:0;padding:12px 14px;border-radius:12px;border:1px solid var(--line);background:var(--page);font-size:14px;color:var(--ink)" /><button class="chip" data-a="settings:save">Save</button></div>';
