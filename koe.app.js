@@ -1326,7 +1326,7 @@ var PROVIDERS = {
     warn: 'Works in Hong Kong. The free models are shared with everyone, so Koe tries a few of them and uses whichever answers first.',
     ph: 'sk-or-v1-…',
     model: 'google/gemma-4-31b-it:free',
-    fallbacks: ['google/gemma-4-31b-it:free', 'google/gemma-4-26b-a4b-it:free', 'liquid/lfm-3-1.7b:free', 'recursive/flint-v1.1:free', 'nvidia/nemotron-3.5-lightning:free', 'openrouter/free']
+    fallbacks: ['google/gemma-4-31b-it:free', 'google/gemma-4-26b-a4b-it:free', 'recursive/flint-v1.1:free', 'nvidia/nemotron-3.5-lightning:free', 'z-ai/glm-5.3:free', 'liquid/lfm-3-1.7b:free']
   }
 };
 
@@ -1408,7 +1408,8 @@ function callGemini(key, model, history, cb) {
     }
     var cand = (j.candidates || [])[0];
     var text = cand && cand.content && cand.content.parts ? cand.content.parts.map(function (p) { return p.text || ''; }).join('') : '';
-    if (!text) { cb({ status: res.status, msg: 'Empty reply from the model.' }, null); return; }
+    if (templateEcho(text)) text = '';
+    if (!text) { cb({ status: res.status, msg: 'Empty reply from the model.', model: true, empty: true }, null); return; }
     cb(null, text);
   }).catch(function (e) {
     cb({ status: 0, msg: 'Could not reach Google: ' + ((e && e.message) || 'network') }, null);
@@ -1436,6 +1437,11 @@ function salvageReasoning(r) {
   var en = r.match(/EN\s*[:：]\s*([^\n]+)/i);
   var tip = r.match(/TIP\s*[:：]\s*([^\n]+)/i);
   return 'JP: ' + jp[1].trim() + (en ? '\nEN: ' + en[1].trim() : '') + (tip ? '\nTIP: ' + tip[1].trim() : '');
+}
+
+// a few small free models answer by parroting the prompt's own template back
+function templateEcho(t) {
+  return /<[a-z][^<>]{6,}>/i.test(t || '');
 }
 
 // on OpenRouter's shared free pool a model can be busy, gone, or answer with nothing.
@@ -1478,7 +1484,9 @@ function callOpenAI(p, key, model, history, cb) {
     var ch = (j.choices || [])[0];
     var mess = (ch && ch.message) || {};
     var text = flatText(mess.content).trim();
+    if (templateEcho(text)) text = '';
     if (!text) text = salvageReasoning(mess.reasoning);
+    if (templateEcho(text)) text = '';
     if (!text) {
       var why = (ch && ch.finish_reason === 'length') ? 'That model ran out of room before it answered.' : 'Empty reply from the model.';
       cb({ status: res.status, msg: why, model: p === 'openrouter', empty: true }, null);
