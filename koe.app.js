@@ -1325,8 +1325,8 @@ var PROVIDERS = {
     hint: 'Open <b>openrouter.ai/keys</b>, sign up with Google, tap <b>Create key</b>. Free, no card. Models ending in <b>:free</b> cost nothing.',
     warn: 'Works in Hong Kong. The free models are shared with everyone, so Koe tries a few of them and uses whichever answers first.',
     ph: 'sk-or-v1-…',
-    model: 'google/gemma-4-31b-it:free',
-    fallbacks: ['google/gemma-4-31b-it:free', 'google/gemma-4-26b-a4b-it:free', 'recursive/flint-v1.1:free', 'nvidia/nemotron-3.5-lightning:free', 'z-ai/glm-5.3:free', 'liquid/lfm-3-1.7b:free']
+    model: 'particle-ai/particle-1:free',
+    fallbacks: ['particle-ai/particle-1:free', 'google/gemma-4-31b-it:free', 'google/gemma-4-26b-a4b-it:free', 'z-ai/glm-5.3:free', 'prime-intellect/intellect-4:free']
   }
 };
 
@@ -1353,7 +1353,7 @@ function modelFor(p) {
   p = p || prov();
   var m = ((S.extra.models && S.extra.models[p]) || '').trim();
   // an older build could save the auto-router, which often answers with nothing: use the named default instead
-  if (p === 'openrouter' && m === 'openrouter/free') m = '';
+  if (p === 'openrouter' && /openrouter\/free|liquid\/lfm|flint|nemotron-3\.5-lightning|scaledown/i.test(m)) m = '';
   return m || provDef(p).model;
 }
 function setModel(m, p) {
@@ -1471,7 +1471,7 @@ function callOpenAI(p, key, model, history, cb) {
   fetch(openAIBase(p) + '/chat/completions', {
     method: 'POST',
     headers: openAIHeaders(p, key),
-    body: JSON.stringify({ model: model, messages: msgs, temperature: 0.85, max_tokens: (p === 'groq' ? 240 : 700) })
+    body: JSON.stringify({ model: model, messages: msgs, temperature: 0.85, max_tokens: (p === 'groq' ? 240 : 900) })
   }).then(function (r) {
     return r.json().then(function (j) { return { ok: r.ok, status: r.status, j: j }; });
   }).then(function (res) {
@@ -1502,15 +1502,16 @@ function ask(history, cb) {
   var p = prov(), key = getKey(p);
   if (!key) { cb('nokey', null); return; }
   var list = [modelFor(p)].concat(provDef(p).fallbacks.filter(function (m) { return m !== modelFor(p); }));
-  var i = 0, last = null;
+  var i = 0, last = null, busy = false;
   var next = function () {
     if (i >= list.length) {
-      if (last && last.status === 429) cb('Every free model is busy right now (they are shared with everyone). Give it a minute and try again.', null);
+      if (busy) cb('Every free model is busy right now (they are shared with everyone). Give it a minute and try again.', null);
       else cb('No model answered just now. Open settings, tap Test it to switch models, then try again.', null);
       return;
     }
     var m = list[i++];
     var done = function (err, txt) {
+      if (err && err.status === 429) busy = true;
       if (err && err.model) { last = err; next(); return; }
       if (err) { cb(err.msg || 'Request failed.', null); return; }
       cb(null, txt);
@@ -1601,17 +1602,18 @@ function testKey(cb) {
     });
     if (!list.length && picked) list.push(picked);
     var hist = [{ role: 'user', parts: [{ text: 'Say hello to me in Japanese.' }] }];
-    var i = 0, last = null;
+    var i = 0, last = null, busy = false;
     var next = function () {
       if (i >= list.length) {
         if (last && (last.status === 401 || last.status === 403 || last.status === 402)) { cb('Did not work: ' + (last.msg || last)); return; }
-        if (last && last.status === 429) { cb('Your key works, but every free model is busy right now (they are shared). Wait a minute and tap Test it again.'); return; }
+        if (busy) { cb('Your key works, but every free model is busy right now (they are shared). Wait a minute and tap Test it again.'); return; }
         cb('The key was read, but no free model answered (' + ((last && last.msg) || 'empty reply') + '). Tap Test it again in a minute.');
         return;
       }
       var model = list[i++];
       var done = function (e2, txt) {
         if (e2) {
+          if (e2.status === 429) busy = true;
           last = e2;
           if (e2.model) { next(); return; }
           cb('Did not work: ' + (e2.msg || e2));
