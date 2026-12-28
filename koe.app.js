@@ -2376,6 +2376,14 @@ function earsFb(phrase, parts, m) {
   if (m.even < 0.6) fixes.push('Your loudness swung: you punched some beats and swallowed others. Same weight on every beat, like counting.');
   if (m.flat != null && m.flat < 0.55) fixes.push('Your pitch moved about ' + Math.round(m.pitch) + ' semitones. That is English stress. Keep it on one level, like reading a list.');
   if (m.gaps > 1) fixes.push('You paused inside the line ' + m.gaps + ' times. Keep it continuous, one breath.');
+  if (!fixes.length && m.score < 85) {
+    var weak = 'even';
+    var e = m.even, f = (m.flat == null ? 2 : m.flat), fl = m.flow;
+    if (f < e && f < fl) weak = 'pitch'; else if (fl < e && fl < f) weak = 'flow';
+    if (weak === 'pitch') fixes.push('A little pitch movement crept in. Keep the whole line on one level, no lift at the end.');
+    else if (weak === 'flow') fixes.push('Keep it in one breath — no pause in the middle of the line.');
+    else fixes.push('Your loudness still wobbles a little. Same weight on every beat, like counting.');
+  }
   if (!fixes.length) fixes.push('Even, flat, right length — that is the Japanese shape. Do it once more without looking.');
   if (m.score < 85) next.push('Record again aiming for ' + Math.min(95, Math.round(m.score + 15)) + '% or better.');
   else next.push('Say it once with your eyes off the screen — that is the real test.');
