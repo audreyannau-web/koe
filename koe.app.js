@@ -1,0 +1,1451 @@
+/* Koe — my Japanese kin. Part 1: state, dates, scoring, voice. */
+(function () {
+'use strict';
+var DAYS = window.KOE_DAYS || [];
+var PHRASES = {};
+DAYS.forEach(function (d) { d.phrases.forEach(function (p) { PHRASES[p.id] = { p: p, day: d.n }; }); });
+var DEADLINE = '2027-01-30';
+var TOTAL = DAYS.length;
+
+/* ---------------- storage ---------------- */
+var K = { prog: 'koe.progress.v1', srs: 'koe.srs.v1', extra: 'koe.extra.v1' };
+function read(k, def) { try { var v = JSON.parse(localStorage.getItem(k)); return v || def; } catch (e) { return def; } }
+function write(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
+
+var state = {
+  prog: read(K.prog, { start: today(), done: {}, streak: 0, best: 0, last: '' }),
+  srs: read(K.srs, {}),
+  extra: read(K.extra, { coins: 0, owned: [], theme: 'cream', micMode: 'auto', games: 0, sessions: 0, acc: [], badges: [] })
+};
+if (!state.extra.coins && state.extra.coins !== 0) state.extra.coins = 0;
+if (!state.extra.owned) state.extra.owned = [];
+if (!state.extra.acc) state.extra.acc = [];
+if (!state.extra.theme) state.extra.theme = 'cream';
+if (!state.extra.micMode) state.extra.micMode = 'auto';
+
+function saveProg() { write(K.prog, state.prog); }
+function saveSrs() { write(K.srs, state.srs); }
+function saveExtra() { write(K.extra, state.extra); }
+
+/* ---------------- dates ---------------- */
+function pad(n) { return (n < 10 ? '0' : '') + n; }
+function today() { var d = new Date(); return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); }
+function toDate(s) { var a = String(s).split('-').map(Number); return new Date(a[0], (a[1] || 1) - 1, a[2] || 1); }
+function dayNum(s) { var d = toDate(s); return Math.round(new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime() / 86400000); }
+function shift(s, n) { var d = toDate(s); d.setDate(d.getDate() + n); return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); }
+var MON = ['January','February','March','April','May','June','July','August','September','October','November','December'];
+var DOW = ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
+function longDate(s) { var d = toDate(s); return DOW[d.getDay()] + ' ' + d.getDate() + ' ' + MON[d.getMonth()]; }
+function shortDate(s) { var d = toDate(s); return d.getDate() + ' ' + MON[d.getMonth()].slice(0, 3); }
+function daysToDeadline() { return dayNum(DEADLINE) - dayNum(today()); }
+
+/* ---------------- course helpers ---------------- */
+function dayData(n) { return DAYS[Math.min(TOTAL, Math.max(1, n)) - 1]; }
+function nextDay() { for (var i = 1; i <= TOTAL; i++) if (!state.prog.done[i]) return i; return TOTAL; }
+function isDone(n) { return !!state.prog.done[n]; }
+function allPhrases() { var out = []; DAYS.forEach(function (d) { d.phrases.forEach(function (p) { out.push(p); }); }); return out; }
+function metPhrases() {
+  var out = [];
+  DAYS.forEach(function (d) {
+    if (!isDone(d.n)) return;
+    d.phrases.forEach(function (p) { out.push(p); });
+  });
+  return out;
+}
+function srsOf(id) { return state.srs[id] || [0, 0, 0, 0]; }
+var IVL = [0, 1, 2, 4, 8, 16];
+function srsUpdate(id, verdict, todayN) {
+  var cur = srsOf(id), lvl = cur[0], reps = cur[2], again = cur[3];
+  if (verdict === 'again') { lvl = 0; again += 1; }
+  else { reps += 1; lvl = Math.min(5, lvl + (verdict === 'easy' ? 2 : 1)); }
+  state.srs[id] = [lvl, todayN + IVL[lvl], reps, again];
+  saveSrs();
+}
+function piles() {
+  var rem = [], shaky = [], learn = [];
+  allPhrases().forEach(function (p) {
+    var v = state.srs[p.id];
+    if (!v) { learn.push(p.id); return; }
+    if (v[0] >= 3) rem.push(p.id); else shaky.push(p.id);
+  });
+  return { remembered: rem, shaky: shaky, learn: learn };
+}
+function dueList() {
+  var t = dayNum(today());
+  return Object.keys(state.srs).filter(function (id) { return PHRASES[id] && state.srs[id][1] <= t; })
+    .sort(function (a, b) { return state.srs[a][1] - state.srs[b][1] || state.srs[a][0] - state.srs[b][0]; });
+}
+function markDay(n) {
+  var t = today();
+  if (state.prog.done[n]) return false;
+  state.prog.done[n] = t;
+  var y = shift(t, -1);
+  if (state.prog.last === t) state.prog.streak = state.prog.streak || 1;
+  else if (state.prog.last === y) state.prog.streak = state.prog.streak + 1;
+  else state.prog.streak = 1;
+  state.prog.last = t;
+  state.prog.best = Math.max(state.prog.best || 0, state.prog.streak);
+  if (!state.prog.start) state.prog.start = t;
+  saveProg();
+  return true;
+}
+function coins(n) {
+  state.extra.coins = Math.max(0, (state.extra.coins || 0) + n);
+  saveExtra();
+  return n;
+}
+function noteAcc(score) {
+  state.extra.acc.push(score);
+  if (state.extra.acc.length > 60) state.extra.acc = state.extra.acc.slice(-60);
+  state.extra.sessions = (state.extra.sessions || 0) + 1;
+  saveExtra();
+}
+
+/* ---------------- pronunciation scoring ---------------- */
+var SMALL = { 'ぁ': 'あ', 'ぃ': 'い', 'ぅ': 'う', 'ぇ': 'え', 'ぉ': 'お', 'ゃ': 'や', 'ゅ': 'ゆ', 'ょ': 'よ', 'ゎ': 'わ' };
+function normKana(s) {
+  s = String(s || '').toLowerCase();
+  s = s.replace(/[\s\u3000]/g, '');
+  s = s.replace(/[、。！？!?.,…・「」『』（）()~〜ー\-–—:;'"’“”]/g, '');
+  s = s.replace(/[ぁぃぅぇぉゃゅょゎ]/g, function (c) { return SMALL[c] || c; });
+  s = s.replace(/っ/g, '');
+  s = s.replace(/は/g, 'わ').replace(/を/g, 'お').replace(/へ/g, 'え');
+  s = s.replace(/(.)\1+/g, '$1');
+  return s;
+}
+function splitMorae(kana) {
+  var chars = String(kana || '').replace(/[\s\u3000]/g, '').split('');
+  var out = [];
+  for (var i = 0; i < chars.length; i++) {
+    var c = chars[i];
+    if ('ゃゅょぁぃぅぇぉ'.indexOf(c) >= 0 && out.length) { out[out.length - 1] += c; continue; }
+    out.push(c);
+  }
+  return out;
+}
+function levenshtein(a, b) {
+  var n = a.length, m = b.length;
+  if (!n) return m; if (!m) return n;
+  var prev = [], i, j;
+  for (j = 0; j <= m; j++) prev[j] = j;
+  for (i = 1; i <= n; i++) {
+    var cur = [i];
+    for (j = 1; j <= m; j++) {
+      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    }
+    prev = cur;
+  }
+  return prev[m];
+}
+function alignMorae(target, heard) {
+  var n = target.length, m = heard.length;
+  var dp = [];
+  for (var i = 0; i <= n; i++) { dp[i] = [i]; }
+  for (var j = 0; j <= m; j++) dp[0][j] = j;
+  for (i = 1; i <= n; i++) for (j = 1; j <= m; j++) {
+    var cost = target[i - 1] === heard[j - 1] ? 0 : 1;
+    dp[i][j] = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost);
+  }
+  var status = new Array(n).fill('bad');
+  i = n; j = m;
+  while (i > 0 && j > 0) {
+    var c = target[i - 1] === heard[j - 1] ? 0 : 1;
+    if (dp[i][j] === dp[i - 1][j - 1] + c) { status[i - 1] = c === 0 ? 'ok' : 'bad'; i--; j--; }
+    else if (dp[i][j] === dp[i - 1][j] + 1) { status[i - 1] = 'bad'; i--; }
+    else { j--; }
+  }
+  while (i > 0) { status[i - 1] = 'bad'; i--; }
+  return status;
+}
+function vowelsOf(kana) { return (normKana(kana).match(/[あいうえお]/g) || []).length; }
+var GOOD = ['Clean. Copy that rhythm again tomorrow and it is yours.', 'That would be understood anywhere in Japan.', 'Good shape. Keep the vowels short and even like that.', 'Nice. Say it once more at speed, like you are not thinking about it.'];
+var MID = ['Close enough to be understood. Once more with the audio, then alone.', 'Nearly there. Keep every beat the same length, no English stress.', 'You are getting it. The vowels matter more than the consonants.'];
+var LOW = ['Not matched this time. Listen once, then copy it like a song.', 'Try again a little slower. Japanese is even, syllable by syllable.'];
+
+function scorePhrase(phrase, heard) {
+  var targetKana = phrase.kana || '';
+  var tMor = splitMorae(targetKana).map(normKana);
+  var hMor = splitMorae(heard).map(normKana);
+  var tn = normKana(targetKana), hn = normKana(heard);
+  var tChars = tn.split(''), hChars = hn.split('');
+  if (!hn) return { score: 0, verdict: 'missed', tips: ['Nothing came through. Try again, a bit closer to the mic.'], heard: '', morae: [], status: [] };
+  var dist = levenshtein(tChars, hChars);
+  var raw = 1 - dist / Math.max(tChars.length, hChars.length, 1);
+  var score = Math.round(Math.max(0, raw) * 100);
+  var status = alignMorae(tMor, hMor);
+  var okAll = status.length > 0 && status.every(function (s) { return s === 'ok'; });
+  if (okAll) score = Math.max(score, 88);
+  var tips = [];
+  var tv = vowelsOf(targetKana), hv = vowelsOf(heard);
+  if (hv && tv && hv < tv - 1) tips.push('You clipped a beat: this line has ' + tv + ' vowel beats, you gave it ' + hv + '.');
+  if (tv && hv > tv + 1) tips.push('A little long. Hold each vowel once, not twice.');
+  var missed = [];
+  tMor.forEach(function (m, i) { if (status[i] === 'bad') missed.push((phrase.morae || [])[i] ? (phrase.morae[i].r || phrase.morae[i].k) : m); });
+  if (missed.length && missed.length <= 4) tips.push('Work on: ' + missed.join(', ') + '. Say those alone first, then the whole line.');
+  if (/r/.test(phrase.jp) && /l/.test(heard)) tips.push('The Japanese r is a light tap, halfway between r and l.');
+  if (/des(u)?$/.test(phrase.jp.replace(/[^a-z]/g, '')) && /です/.test(heard)) tips.push('The u in "desu" is almost silent, so it lands like "des".');
+  var verdict = score >= 85 ? 'clean' : score >= 65 ? 'close' : score >= 40 ? 'shaky' : 'missed';
+  var pool = verdict === 'clean' ? GOOD : verdict === 'close' ? MID : LOW;
+  tips.unshift(pool[phrase.jp.length % pool.length]);
+  var kanji = /[\u4e00-\u9fff]/.test(heard);
+  return { score: score, verdict: verdict, tips: tips, heard: heard, morae: (phrase.morae || []), status: status, kanji: kanji };
+}
+
+/* ---------------- voice ---------------- */
+var Voice = {
+  voices: [], ja: null, ready: false,
+  init: function () {
+    if (typeof speechSynthesis === 'undefined') return;
+    var self = this;
+    var load = function () {
+      self.voices = speechSynthesis.getVoices() || [];
+      var ja = self.voices.filter(function (v) { return v.lang && v.lang.toLowerCase().indexOf('ja') === 0; });
+      self.ja = ja.filter(function (v) { return /kyoko|otoya|o-ren|nanami|haruka|ayumi/i.test(v.name); })[0] || ja[0] || null;
+      self.ready = !!self.ja;
+    };
+    load();
+    speechSynthesis.onvoiceschanged = load;
+  },
+  has: function () { return !!(this.ja || (this.init(), this.ja)); },
+  say: function (text, rate, onEnd) {
+    if (typeof speechSynthesis === 'undefined' || !text) { if (onEnd) onEnd(); return false; }
+    if (!this.ja) this.init();
+    if (!this.ja) { if (onEnd) onEnd(); return false; }
+    try {
+      speechSynthesis.cancel();
+      var u = new SpeechSynthesisUtterance(text);
+      u.voice = this.ja; u.lang = this.ja.lang || 'ja-JP'; u.rate = rate || 0.9; u.pitch = 1;
+      if (onEnd) { u.onend = onEnd; u.onerror = onEnd; }
+      speechSynthesis.speak(u);
+      return true;
+    } catch (e) { if (onEnd) onEnd(); return false; }
+  },
+  sayMany: function (list, onEnd) {
+    if (!this.ja) this.init();
+    if (!this.ja) { if (onEnd) onEnd(); return false; }
+    var i = 0, self = this;
+    var next = function () {
+      if (i >= list.length) { if (onEnd) onEnd(); return; }
+      var item = list[i++];
+      var u = new SpeechSynthesisUtterance(item.text);
+      u.voice = self.ja; u.lang = self.ja.lang || 'ja-JP'; u.rate = item.rate || 0.85; u.pitch = 1;
+      u.onend = next; u.onerror = next;
+      speechSynthesis.speak(u);
+    };
+    try { speechSynthesis.cancel(); } catch (e) {}
+    next();
+    return true;
+  },
+  stop: function () { try { speechSynthesis.cancel(); } catch (e) {} }
+};
+
+/* ---------------- microphone ---------------- */
+var SRClass = (typeof window !== 'undefined') && (window.SpeechRecognition || window.webkitSpeechRecognition);
+var Mic = {
+  supported: !!SRClass,
+  primed: false,
+  fails: 0,
+  permission: 'unknown',
+  prime: function () {
+    var self = this;
+    if (this.primed) return Promise.resolve(true);
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { this.primed = true; return Promise.resolve(true); }
+    return navigator.mediaDevices.getUserMedia({ audio: true }).then(function (st) {
+      st.getTracks().forEach(function (t) { t.stop(); });
+      self.primed = true; self.permission = 'granted';
+      return true;
+    }).catch(function (e) {
+      self.permission = (e && e.name) || 'denied';
+      return false;
+    });
+  },
+  listen: function (cb) {
+    if (!SRClass) { cb({ ok: false, error: 'unsupported' }); return; }
+    var self = this;
+    try { Voice.stop(); } catch (e) {}
+    var rec, done = false, finalText = '', alts = [], wd = null, got = false;
+    var finish = function (payload) {
+      if (done) return; done = true;
+      if (wd) clearTimeout(wd);
+      cb(payload);
+    };
+    try { rec = new SRClass(); } catch (e) { finish({ ok: false, error: 'unsupported' }); return; }
+    rec.lang = 'ja-JP';
+    rec.continuous = false;
+    rec.interimResults = true;
+    try { rec.maxAlternatives = 3; } catch (e) {}
+    rec.onstart = function () { got = true; };
+    rec.onaudiostart = function () { got = true; };
+    rec.onresult = function (ev) {
+      var res = ev.results[ev.results.length - 1];
+      if (!res) return;
+      var list = [];
+      for (var i = 0; i < res.length; i++) if (res[i] && res[i].transcript) list.push(String(res[i].transcript));
+      if (!list.length) return;
+      if (res.isFinal) { finalText = list[0]; alts = list; finish({ ok: true, text: finalText, alts: alts }); }
+      else { finalText = list[0]; alts = list; }
+    };
+    rec.onerror = function (ev) {
+      var code = (ev && ev.error) || 'error';
+      if (code === 'no-speech' && finalText) { finish({ ok: true, text: finalText, alts: alts }); return; }
+      finish({ ok: false, error: code });
+    };
+    rec.onend = function () {
+      if (finalText) finish({ ok: true, text: finalText, alts: alts });
+      else finish({ ok: false, error: got ? 'empty' : 'blocked' });
+    };
+    /* watchdog: never stop() the session — cutting a session is what makes
+       later sessions deaf on iOS. Just report and let it end on its own. */
+    wd = setTimeout(function () { finish({ ok: false, error: 'timeout' }); }, 14000);
+    try { rec.start(); } catch (e) { finish({ ok: false, error: 'blocked' }); }
+  }
+};
+
+/* ---------------- recorder (always works) ---------------- */
+var Rec = {
+  stream: null, mr: null, chunks: [], url: null, supported: !!(navigator.mediaDevices && window.MediaRecorder),
+  start: function () {
+    var self = this;
+    return navigator.mediaDevices.getUserMedia({ audio: true }).then(function (st) {
+      self.stream = st;
+      var type = '';
+      ['audio/mp4', 'audio/aac', 'audio/webm;codecs=opus', 'audio/webm'].forEach(function (t) {
+        if (!type && window.MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(t)) type = t;
+      });
+      self.chunks = [];
+      self.mr = type ? new MediaRecorder(st, { mimeType: type }) : new MediaRecorder(st);
+      self.mr.ondataavailable = function (e) { if (e.data && e.data.size) self.chunks.push(e.data); };
+      self.mr.start();
+      return true;
+    }).catch(function () { return false; });
+  },
+  stop: function () {
+    var self = this;
+    return new Promise(function (res) {
+      if (!self.mr || self.mr.state === 'inactive') { res(null); return; }
+      self.mr.onstop = function () {
+        var blob = new Blob(self.chunks, { type: self.chunks[0] ? self.chunks[0].type : 'audio/mp4' });
+        if (self.url) URL.revokeObjectURL(self.url);
+        self.url = URL.createObjectURL(blob);
+        if (self.stream) { self.stream.getTracks().forEach(function (t) { t.stop(); }); self.stream = null; }
+        res(self.url);
+      };
+      try { self.mr.stop(); } catch (e) { res(null); }
+    });
+  }
+};
+
+window.KOE = { DAYS: DAYS, PHRASES: PHRASES, state: state, Voice: Voice, Mic: Mic, Rec: Rec,
+  scorePhrase: scorePhrase, today: today, dayNum: dayNum, shift: shift, longDate: longDate, shortDate: shortDate,
+  dayData: dayData, nextDay: nextDay, isDone: isDone, metPhrases: metPhrases, allPhrases: allPhrases,
+  srsOf: srsOf, srsUpdate: srsUpdate, piles: piles, dueList: dueList, markDay: markDay, coins: coins, noteAcc: noteAcc,
+  saveExtra: saveExtra, saveProg: saveProg, saveSrs: saveSrs, TOTAL: TOTAL, DEADLINE: DEADLINE, daysToDeadline: daysToDeadline,
+  IVL: IVL, pad: pad };
+})();
+/* Koe — Part 2: shell, today, lesson phrase stage. */
+(function () {
+'use strict';
+var K = window.KOE, S = K.state, DAYS = K.DAYS;
+var ui = { view: 'today', L: null, call: null, game: null, listening: false, micError: '', recState: '', recUrl: '', banner: null, toast: null, tick: 0 };
+var root = document.getElementById('root');
+
+function esc(s) { return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) { return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]; }); }
+function toast(msg) { ui.toast = msg; render(); setTimeout(function () { if (ui.toast === msg) { ui.toast = null; render(); } }, 1600); }
+
+/* ---------------- shell ---------------- */
+var ICON = {
+  today: '<path d="M4 5.5h16M4 12h16M4 18.5h10"/>',
+  practise: '<path d="M12 4.5 14.6 10l5.9.8-4.3 4.1 1 5.9-5.2-2.8-5.2 2.8 1-5.9L3.5 10.8 9.4 10Z"/>',
+  revise: '<path d="M4.5 12a7.5 7.5 0 1 1 2.6 5.7M4.5 7v5h5"/>',
+  progress: '<path d="M4 19V9m5 10V5m5 14v-7m5 7V8"/>'
+};
+function tabs() {
+  var v = (ui.view === 'lesson' || ui.view === 'call' || ui.view === 'live' || ui.view === 'settings') ? 'today' : ui.view;
+  var items = [['today', 'Today'], ['practise', 'Practise'], ['revise', 'Revise'], ['progress', 'Progress']];
+  return '<nav class="tabs"><div class="inner">' + items.map(function (it) {
+    return '<button class="tab' + (v === it[0] ? ' on' : '') + '" data-a="tab:' + it[0] + '">' +
+      '<svg viewBox="0 0 24 24">' + ICON[it[0]] + '</svg>' + it[1] + '</button>';
+  }).join('') + '</div></nav>';
+}
+function header() {
+  var d = K.nextDay(), streak = S.prog.streak || 0;
+  return '<div class="hdr"><span class="brand">Koe: My Japanese Kin</span>' +
+    '<span class="meta">day ' + d + ' of ' + K.TOTAL + (streak ? ' · ' + streak + ' day streak' : '') + '</span></div>';
+}
+function micBanner() {
+  if (S.extra.micMode === 'record') {
+    return '<div class="banner"><span>🎙️</span><span><b>Record and compare is on.</b> iPhone Safari can\'t score speech reliably (a known Apple bug), so Koe records you, plays it back next to its own voice, and you mark it. <button class="btn ghost" style="padding:0;font-size:13px;text-decoration:underline" data-a="mic:retry">Try voice scoring again</button></span></div>';
+  }
+  if (!K.Mic.supported) {
+    return '<div class="banner"><span>🎙️</span><span><b>This browser can\'t score speech.</b> Say each line out loud with the audio, then mark it yourself. Everything else works.</span></div>';
+  }
+  if (ui.micError === 'denied' || ui.micError === 'not-allowed') {
+    return '<div class="banner"><span>🎙️</span><span><b>The mic is blocked.</b> Tap the mic again and choose Allow, or turn Koe on in Settings › Safari › Microphone.</span></div>';
+  }
+  return '';
+}
+
+/* ---------------- today ---------------- */
+function viewToday() {
+  var n = K.nextDay(), d = K.dayData(n), done = K.isDone(n);
+  var h = header();
+  h += '<div class="eyebrow">' + esc(K.longDate(K.today())) + ' · week ' + d.week + ' of 5</div>';
+  if (!done) {
+    h += '<h1 class="title">' + esc(d.title) + '</h1>';
+    h += '<p class="lede">Day ' + n + ' of ' + K.TOTAL + ' · talking to ' + esc(d.scenario.toLowerCase()) + ' · ' + d.phrases.length + ' phrases, about five minutes.</p>';
+    h += '<div class="card"><ul class="plist">' + d.phrases.map(function (p) {
+      return '<li><span class="jp">' + esc(p.jp) + '</span><span class="en">' + esc(p.en) + '</span></li>';
+    }).join('') + '</ul></div>';
+    h += micBanner();
+    h += '<div class="stack">';
+    h += '<button class="btn primary wide" data-a="start:' + n + '">Start day ' + n + '</button>';
+    h += '<button class="btn wide" data-a="call">Call Koe — talk it through</button>';
+    h += '<button class="btn wide" data-a="live">' + (window.KOE.getKey && window.KOE.getKey() ? 'Live tutor — say anything' : 'Live tutor (add a free key)') + '</button>';
+    h += '<button class="btn ghost wide" data-a="talk:' + n + '">Skip straight to the conversation</button>';
+    h += '</div>';
+    var dl = K.daysToDeadline();
+    if (dl > 0) h += '<p class="note">' + dl + ' days until 30 Jan. One lesson a day gets you there with a day spare.</p>';
+  } else {
+    var nd = K.dayData(Math.min(K.TOTAL, n));
+    h += '<h1 class="title">Day ' + n + ' done</h1>';
+    h += '<p class="lede">' + (S.prog.streak || 1) + ' day' + ((S.prog.streak || 1) > 1 ? 's' : '') + ' in a row. Your phrases are in the deck and come back on their own.</p>';
+    h += '<div class="stat"><div class="box"><div class="n">' + (S.prog.streak || 0) + '</div><div class="l">streak</div></div>' +
+      '<div class="box"><div class="n">' + Object.keys(S.prog.done).length + '</div><div class="l">days done</div></div>' +
+      '<div class="box"><div class="n">' + (S.extra.coins || 0) + '</div><div class="l">coins</div></div></div>';
+    h += micBanner();
+    h += '<div class="stack">';
+    h += '<button class="btn primary wide" data-a="call">Call Koe — free chat practice</button>';
+    h += '<button class="btn wide" data-a="live">Live tutor</button>';
+    h += '<button class="btn wide" data-a="tab:practise">Play the games</button>';
+    h += '<button class="btn quiet wide" data-a="start:' + n + '">Redo day ' + n + '</button>';
+    h += '</div>';
+    if (n < K.TOTAL) {
+      h += '<div class="eyebrow">Tomorrow</div><div class="card tight"><div class="row between"><div><div class="serif" style="font-size:17px">' + esc(K.dayData(n + 1).title) + '</div><div class="sub" style="font-size:13px;color:var(--ink-soft)">Day ' + (n + 1) + ' · ' + esc(K.dayData(n + 1).scenario) + '</div></div></div></div>';
+    }
+  }
+  return h;
+}
+
+/* ---------------- lesson ---------------- */
+function curPhrase(L) { return L.day.phrases[L.pi] || L.day.phrases[0]; }
+function startLesson(n, skipToTalk) {
+  var d = K.dayData(n);
+  ui.view = 'lesson';
+  ui.L = { n: n, day: d, stage: skipToTalk ? 'talk' : 'intro', pi: 0, fb: null, chat: [], ti: 0, earned: 0, turnOk: 0 };
+  ui.micError = ''; ui.listening = false; ui.recState = ''; ui.recUrl = '';
+  if (skipToTalk) seedTalk();
+  render();
+}
+var TUTOR_OK = [{ jp: 'はい、どうぞ。', en: 'Yes, here you go.' }, { jp: 'かしこまりました。', en: 'Certainly.' }, { jp: 'ああ、いいですね。', en: 'Ah, that is good.' }, { jp: 'はい、わかりました。', en: 'Yes, understood.' }, { jp: 'どうも。', en: 'Thanks.' }, { jp: 'ええ、だいじょうぶですよ。', en: 'Yes, that is fine.' }];
+var TUTOR_AGAIN = [{ jp: 'すみません、もういちどおねがいします。', en: 'Sorry, one more time please.' }, { jp: 'え？もういちどいってください。', en: 'Hm? Say that again.' }, { jp: 'ゆっくりおねがいします。', en: 'Slowly, please.' }];
+
+function seedTalk() {
+  var L = ui.L;
+  L.stage = 'talk'; L.ti = 0; L.chat = [{ who: 'tutor', jp: L.day.opener.jp, en: L.day.opener.en }];
+  setTimeout(function () { K.Voice.sayMany([{ text: L.day.openerKana, rate: .8 }, { text: L.day.turns[0].cueKana, rate: .8 }]); }, 250);
+}
+function dots(total, i) {
+  var h = '<div class="dots">';
+  for (var j = 0; j < total; j++) h += '<span class="dot' + (j < i ? ' done' : j === i ? ' now' : '') + '"></span>';
+  return h + '</div>';
+}
+function scoreCard(fb, phrase) {
+  if (!fb) return '';
+  if (fb.self) {
+    return '<div class="card tight" style="margin-top:14px"><div class="row between"><span class="pill gold">self-marked</span><span class="heard">' + esc(fb.self === 'clean' ? 'counted as clean' : 'coming back soon') + '</span></div>' +
+      '<p class="note" style="text-align:left;margin-top:8px">No score from the mic, so this one is on trust. Listen again, say it out loud, and mark it.</p></div>';
+  }
+  var cls = fb.verdict === 'clean' ? 'good' : fb.verdict === 'close' ? 'mid' : 'low';
+  var h = '<div class="card tight" style="margin-top:14px">';
+  if (fb.unscored) {
+    h += '<div class="row between"><span class="pill warn">couldn\'t score</span><span class="heard">I heard: ' + esc(fb.heard) + '</span></div>';
+    h += '<p class="note" style="text-align:left;margin-top:8px">Safari came back with kanji, so there is no clean syllable score. Judge it yourself:</p>';
+    h += '<div class="spread" style="margin-top:10px"><button class="chip" data-a="self:clean">Said it clean</button><button class="chip" data-a="self:no">Not yet</button></div>';
+    return h + '</div>';
+  }
+  h += '<div class="score ' + cls + '"><div class="num">' + fb.score + '<span style="font-size:16px">%</span></div><div><div class="verdict">' + esc(fb.verdict) + '</div><div class="heard">' + (fb.heard ? 'I heard: ' + esc(fb.heard) : 'nothing clear came back') + '</div></div></div>';
+  if (fb.morae && fb.morae.length) {
+    h += '<div class="morae">' + fb.morae.map(function (m, i) {
+      var st = fb.status[i];
+      return '<span class="mora ' + (st === 'ok' ? 'ok' : 'bad') + '"><span class="k">' + esc(m.k) + '</span><span class="r">' + esc(m.r || '·') + '</span></span>';
+    }).join('') + '</div>';
+  }
+  if (fb.tips && fb.tips.length) h += '<ul class="tips">' + fb.tips.slice(0, 3).map(function (t) { return '<li>' + esc(t) + '</li>'; }).join('') + '</ul>';
+  return h + '</div>';
+}
+function micButton(label) {
+  var cls = 'mic' + (ui.listening ? ' listening' : ui.recState === 'recording' ? ' rec' : '');
+  var aria = ui.listening ? 'Listening' : ui.recState === 'recording' ? 'Recording, tap to stop' : label;
+  return '<div class="micwrap"><button class="' + cls + '" data-a="mic" aria-label="' + aria + '"><span class="ring"></span>' +
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M12 3.6a3 3 0 0 1 3 3v5a3 3 0 0 1-6 0v-5a3 3 0 0 1 3-3Z" fill="currentColor" stroke="none"/><path d="M6.6 11.4a5.4 5.4 0 0 0 10.8 0M12 17v3.6"/></svg></button>' +
+    '<div class="mic-hint">' + esc(ui.listening ? 'listening… say it now' : ui.recState === 'recording' ? 'recording — tap to stop' : label) + '</div></div>';
+}
+function viewLesson() {
+  var L = ui.L;
+  if (!L) { ui.view = 'today'; return viewToday(); }
+  var h = header();
+  if (L.stage === 'intro') {
+    h += '<div class="eyebrow">day ' + L.n + ' · ' + esc(L.day.scenario) + '</div>';
+    h += '<h1 class="title">' + esc(L.day.title) + '</h1>';
+    h += '<p class="lede">Koe plays the other person. You say every line out loud, one at a time. ' + L.day.phrases.length + ' phrases, then the conversation.</p>';
+    h += '<div class="card"><div class="row between"><div><div class="serif" style="font-size:17px">' + esc(L.day.opener.jp) + '</div><div class="sub" style="font-size:13px;color:var(--ink-soft)">' + esc(L.day.opener.en) + '</div></div><button class="chip" data-a="say:' + esc(L.day.openerKana) + '">Hear it</button></div></div>';
+    h += micBanner();
+    h += '<div class="stack"><button class="btn primary wide" data-a="phrases">Start the phrases</button>' +
+      '<button class="btn quiet wide" data-a="skip-talk">Straight to the conversation</button></div>';
+    return h;
+  }
+  if (L.stage === 'phrase') {
+    var p = curPhrase(L), total = L.day.phrases.length;
+    h += dots(total, L.pi);
+    h += '<div class="eyebrow" style="text-align:center">phrase ' + (L.pi + 1) + ' of ' + total + '</div>';
+    h += '<div class="phrase">' + esc(p.jp) + '</div>';
+    h += '<p class="meaning">' + esc(p.en) + '</p>';
+    if (p.note) h += '<p class="note">' + esc(p.note) + '</p>';
+    h += '<div class="spread" style="justify-content:center;margin:16px 0 0">' +
+      '<button class="chip" data-a="say:' + esc(p.kana) + '">🔊 Hear it</button>' +
+      '<button class="chip" data-a="slow:' + esc(p.kana) + '">🐢 Slower</button></div>';
+    h += micButton(S.extra.micMode === 'record' ? 'tap to record' : 'tap and say it');
+    if (ui.recState === 'done' && ui.recUrl) {
+      h += '<div class="card tight"><div class="spread"><button class="chip" data-a="play:rec">▶ your voice</button><button class="chip" data-a="play:model:' + esc(p.kana) + '">▶ Koe</button></div>' +
+        '<div class="spread" style="margin-top:10px"><button class="chip" data-a="self:clean">Said it clean</button><button class="chip" data-a="self:no">Not yet</button></div></div>';
+    }
+    if (ui.micError) h += '<div class="banner" style="margin-top:14px"><span>🎙️</span><span>' + esc(micMessage(ui.micError)) + '</span></div>';
+    h += scoreCard(L.fb, p);
+    h += '<div class="spread" style="margin-top:18px;justify-content:space-between">' +
+      '<button class="btn quiet" data-a="skip">Skip</button>' +
+      '<button class="btn primary" data-a="next">' + (L.pi >= total - 1 ? 'To the conversation' : 'Next phrase') + '</button></div>';
+    return h;
+  }
+  return h + viewTalk(L);
+}
+function micMessage(code) {
+  if (code === 'unsupported') return 'This browser has no speech recognition. Say the line with the audio, then mark it yourself.';
+  if (code === 'not-allowed' || code === 'service-not-allowed' || code === 'blocked') return 'The mic is blocked in this window. Tap again and allow it, then try once more.';
+  if (code === 'no-speech') return 'I did not hear anything. Tap, then speak straight away — no pause.';
+  if (code === 'timeout') return 'That timed out. Tap and start speaking straight away.';
+  if (code === 'network') return 'The speech service could not be reached. Try once more, or mark it yourself.';
+  if (code === 'denied') return 'Koe needs the mic once. Tap the mic and choose Allow.';
+  return 'I could not catch that. Try once more, or mark it yourself.';
+}
+
+/* ---------------- mic glue ---------------- */
+function handleListen(phrase) {
+  var L = ui.L;
+  if (S.extra.micMode === 'record') {
+    if (ui.recState === 'recording') {
+      K.Rec.stop().then(function (url) { ui.recState = url ? 'done' : ''; ui.recUrl = url || ''; render(); });
+      return;
+    }
+    ui.recState = 'recording'; ui.recUrl = ''; render();
+    K.Rec.start().then(function (ok) {
+      if (!ok) { ui.recState = ''; ui.micError = 'denied'; render(); return; }
+      setTimeout(function () {
+        if (ui.recState !== 'recording') return;
+        K.Rec.stop().then(function (url) { ui.recState = url ? 'done' : ''; ui.recUrl = url || ''; render(); });
+      }, 4500);
+    });
+    return;
+  }
+  var go = function () {
+    ui.listening = true; ui.micError = ''; render();
+    K.Mic.listen(function (res) {
+      ui.listening = false;
+      if (!res.ok) {
+        K.Mic.fails = (K.Mic.fails || 0) + 1;
+        ui.micError = res.error;
+        if (K.Mic.fails >= 2 && S.extra.micMode === 'auto') {
+          S.extra.micMode = 'record'; K.saveExtra();
+          ui.micError = '';
+          toast('Switched to record-and-compare');
+        }
+        render(); return;
+      }
+      K.Mic.fails = 0;
+      var sc = K.scorePhrase(phrase, res.text);
+      if (sc.kanji && sc.score < 45) { L.fb = { unscored: true, heard: sc.heard }; render(); return; }
+      L.fb = sc;
+      K.noteAcc(sc.score);
+      L.earned += K.coins(sc.verdict === 'clean' ? 3 : 2);
+      if (L.stage === 'talk') talkScored(sc);
+      render();
+    });
+  };
+  if (K.Mic.primed || !navigator.mediaDevices) { go(); return; }
+  K.Mic.prime().then(function (ok) {
+    if (!ok) { ui.micError = 'denied'; render(); return; }
+    go();
+  });
+}
+
+window.KOE.ui = ui;
+window.KOE.render = function () { render(); };
+window.KOE.startLesson = startLesson;
+
+/* ---------------- render + events ---------------- */
+function render() {
+  var body;
+  if (ui.view === 'lesson') body = viewLesson();
+  else if (ui.view === 'practise') body = viewPractise();
+  else if (ui.view === 'revise') body = viewRevise();
+  else if (ui.view === 'progress') body = viewProgress();
+  else if (ui.view === 'shop') body = viewShop();
+  else if (ui.view === 'settings') body = viewSettings();
+  else if (ui.view === 'live') body = viewLive();
+  else body = viewToday();
+  root.innerHTML = '<div class="app">' + body + '</div>' + tabs() + (ui.call ? viewCall() : '') + (ui.toast ? '<div class="toast">' + esc(ui.toast) + '</div>' : '');
+  document.documentElement.setAttribute('data-theme', S.extra.theme || 'cream');
+}
+
+document.addEventListener('click', function (ev) {
+  var el = ev.target.closest ? ev.target.closest('[data-a]') : null;
+  if (!el) return;
+  var a = el.getAttribute('data-a');
+  var parts = a.split(':');
+  var arg = parts.slice(1).join(':');
+  ev.preventDefault();
+  switch (parts[0]) {
+    case 'tab': ui.view = arg; ui.L = null; K.Voice.stop(); render(); break;
+    case 'start': startLesson(Number(arg), false); break;
+    case 'talk': startLesson(Number(arg), true); break;
+    case 'phrases': ui.L.stage = 'phrase'; ui.L.pi = 0; ui.L.fb = null; render(); sayCurrent(); break;
+    case 'say': K.Voice.say(arg, 0.85); break;
+    case 'slow': K.Voice.say(arg, 0.6); break;
+    case 'play:rec': if (ui.recUrl) { var au = new Audio(ui.recUrl); au.play(); } break;
+    case 'play:model': K.Voice.say(arg, 0.85); break;
+    case 'mic': if (ui.L) handleListen(curPhrase(ui.L)); break;
+    case 'self:clean': selfMark(true); break;
+    case 'self:no': selfMark(false); break;
+    case 'next': nextPhrase(); break;
+    case 'skip': skipPhrase(); break;
+    case 'skip-talk': seedTalk(); render(); break;
+    case 'mic:retry': S.extra.micMode = 'auto'; K.Mic.fails = 0; K.saveExtra(); toast('Voice scoring back on'); break;
+    case 'call': startCall(); break;
+    case 'live': if (window.KOE.startLive) window.KOE.startLive(); break;
+    case 'settings': ui.view = 'settings'; ui.keyMsg = ''; render(); break;
+    case 'endcall': endCall(); break;
+    case 'callmic': if (ui.call) callMic(); break;
+    case 'game': openGame(arg); break;
+    case 'opt': answerOpt(Number(arg)); break;
+    case 'tile': pickTile(Number(arg)); break;
+    case 'flip': ui.game && (ui.game.flipped = !ui.game.flipped); render(); break;
+    case 'buy': buyItem(arg); break;
+    case 'use': useItem(arg); break;
+    case 'drill': startDrill(); break;
+    case 'shop': ui.view = 'shop'; render(); break;
+    case 'back': ui.view = 'today'; render(); break;
+    case 'reveal': ui.reveal = !ui.reveal; render(); break;
+  }
+});
+
+function sayCurrent() {
+  var L = ui.L; if (!L) return;
+  var p = curPhrase(L);
+  setTimeout(function () { K.Voice.say(p.kana, 0.82); }, 120);
+}
+function nextPhrase() {
+  var L = ui.L;
+  L.fb = null; ui.micError = ''; ui.recState = ''; ui.recUrl = '';
+  if (L.pi >= L.day.phrases.length - 1) { finishPhrases(); return; }
+  L.pi += 1; render(); sayCurrent();
+}
+function skipPhrase() {
+  var L = ui.L;
+  L.fb = null; ui.micError = ''; ui.recState = ''; ui.recUrl = '';
+  if (L.pi >= L.day.phrases.length - 1) { finishPhrases(); return; }
+  L.pi += 1; render(); sayCurrent();
+}
+function selfMark(clean) {
+  var L = ui.L; if (!L) return;
+  var p = L.stage === 'talk' ? K.PHRASES[L.day.turns[Math.min(L.ti, L.day.turns.length - 1)].id].p : curPhrase(L);
+  K.srsUpdate(p.id, clean ? 'good' : 'again', K.dayNum(K.today()));
+  L.fb = { self: clean ? 'clean' : 'no' };
+  if (clean) L.earned += K.coins(1);
+  if (L.stage === 'talk') talkScored(L.fb);
+  render();
+}
+function finishPhrases() {
+  var L = ui.L;
+  L.stage = 'talk';
+  seedTalk();
+  render();
+}
+
+/* views filled in by later parts */
+function viewPractise() { return window.KOE.viewPractise ? window.KOE.viewPractise() : ''; }
+function viewRevise() { return window.KOE.viewRevise ? window.KOE.viewRevise() : ''; }
+function viewProgress() { return window.KOE.viewProgress ? window.KOE.viewProgress() : ''; }
+function viewShop() { return window.KOE.viewShop ? window.KOE.viewShop() : ''; }
+function viewTalk(L) { return window.KOE.viewTalk ? window.KOE.viewTalk(L) : ''; }
+function viewCall() { return window.KOE.viewCall ? window.KOE.viewCall() : ''; }
+function viewLive() { return window.KOE.viewLive ? window.KOE.viewLive() : ''; }
+function viewSettings() { return window.KOE.viewSettings ? window.KOE.viewSettings() : ''; }
+function startCall() { if (window.KOE.startCall) window.KOE.startCall(); }
+function endCall() { if (window.KOE.endCall) window.KOE.endCall(); }
+function callMic() { if (window.KOE.callMic) window.KOE.callMic(); }
+function talkScored(fb) { if (window.KOE.talkScored) window.KOE.talkScored(fb); }
+function openGame(n) { if (window.KOE.openGame) window.KOE.openGame(n); }
+function answerOpt(i) { if (window.KOE.answerOpt) window.KOE.answerOpt(i); }
+function pickTile(i) { if (window.KOE.pickTile) window.KOE.pickTile(i); }
+function buyItem(id) { if (window.KOE.buyItem) window.KOE.buyItem(id); }
+function useItem(id) { if (window.KOE.useItem) window.KOE.useItem(id); }
+function startDrill() { if (window.KOE.startDrill) window.KOE.startDrill(); }
+
+window.KOE.render = render;
+window.KOE.esc = esc;
+window.KOE.toast = toast;
+window.KOE.micBanner = micBanner;
+window.KOE.header = header;
+window.KOE.micButton = micButton;
+window.KOE.scoreCard = scoreCard;
+window.KOE.dots = dots;
+window.KOE.handleListen = handleListen;
+window.KOE.ui = ui;
+window.KOE.micMessage = micMessage;
+})();
+/* Koe — Part 3: conversation, call screen. */
+(function () {
+'use strict';
+var K = window.KOE, S = K.state, ui = K.ui;
+var esc = K.esc;
+
+var OK = [{ jp: 'はい、どうぞ。', en: 'Yes, here you go.' }, { jp: 'かしこまりました。', en: 'Certainly.' }, { jp: 'ああ、いいですね。', en: 'Ah, that is good.' }, { jp: 'はい、わかりました。', en: 'Yes, understood.' }, { jp: 'どうも。', en: 'Thanks.' }, { jp: 'ええ、だいじょうぶですよ。', en: 'Yes, that is fine.' }];
+var AGAIN = [{ jp: 'すみません、もういちどおねがいします。', en: 'Sorry, one more time please.' }, { jp: 'え？もういちどいってください。', en: 'Hm? Say that again.' }, { jp: 'ゆっくりおねがいします。', en: 'Slowly, please.' }];
+
+function bubble(m) {
+  if (m.who === 'tutor') {
+    return '<div class="bub tutor"><span class="tag">Koe</span><span class="jp">' + esc(m.jp) + '</span>' + (m.en ? '<span class="en">' + esc(m.en) + '</span>' : '') + '</div>';
+  }
+  var cls = 'bub you' + (m.verdict && m.verdict !== 'clean' && m.verdict !== 'close' ? ' bad' : '');
+  var tail = m.score != null ? ' · ' + m.score + '%' : m.self ? ' · marked' : '';
+  return '<div class="' + cls + '"><span class="tag">you' + tail + '</span><span class="jp">' + esc(m.jp) + '</span></div>';
+}
+
+/* ---------------- lesson conversation ---------------- */
+function viewTalk(L) {
+  if (L.stage === 'done') return viewDone(L);
+  var turn = L.day.turns[Math.min(L.ti, L.day.turns.length - 1)];
+  var phrase = K.PHRASES[turn.id].p;
+  var h = '';
+  h += '<div class="eyebrow">day ' + L.n + ' · conversation · ' + (L.ti + 1) + ' of ' + L.day.turns.length + '</div>';
+  h += '<div class="card"><div class="chat">' + L.chat.map(bubble).join('') + '</div></div>';
+  h += '<div class="card tight">';
+  h += '<div class="row between"><div><div class="serif" style="font-size:16px">' + esc(turn.cue) + '</div><div class="sub" style="font-size:12px;color:var(--ink-soft)">' + esc(turn.cueEn) + '</div></div><button class="chip" data-a="say:' + esc(turn.cueKana) + '">▶</button></div>';
+  h += '<div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--line)">';
+  h += '<div class="row between"><div><div class="serif" style="font-size:19px">' + esc(phrase.jp) + '</div><div class="sub" style="font-size:13px;color:var(--ink-soft)">' + esc(phrase.en) + '</div></div><button class="chip" data-a="say:' + esc(phrase.kana) + '">🔊</button></div>';
+  h += '</div></div>';
+  h += K.micButton(S.extra.micMode === 'record' ? 'tap to record' : 'tap and say it');
+  if (ui.recState === 'done' && ui.recUrl) {
+    h += '<div class="card tight"><div class="spread"><button class="chip" data-a="play:rec">▶ your voice</button><button class="chip" data-a="play:model:' + esc(phrase.kana) + '">▶ Koe</button></div>' +
+      '<div class="spread" style="margin-top:10px"><button class="chip" data-a="self:clean">Said it clean</button><button class="chip" data-a="self:no">Not yet</button></div></div>';
+  }
+  if (ui.micError) h += '<div class="banner" style="margin-top:12px"><span>🎙️</span><span>' + esc(K.micMessage(ui.micError)) + '</span></div>';
+  h += K.scoreCard(L.fb, phrase);
+  h += '<div class="spread" style="margin-top:16px;justify-content:space-between"><button class="btn quiet" data-a="skip">Skip this line</button><button class="btn quiet" data-a="talk:' + L.n + '">Restart</button></div>';
+  return h;
+}
+
+function viewDone(L) {
+  var acc = S.extra.acc.slice(-L.day.phrases.length);
+  var avg = acc.length ? Math.round(acc.reduce(function (a, b) { return a + b; }, 0) / acc.length) : null;
+  var h = '';
+  h += '<div class="eyebrow">day ' + L.n + ' of ' + K.TOTAL + '</div>';
+  h += '<h1 class="title">Day ' + L.n + ' done</h1>';
+  h += '<p class="lede">' + (S.prog.streak || 1) + ' day' + ((S.prog.streak || 1) > 1 ? 's' : '') + ' in a row. ' + L.day.phrases.length + ' phrases are in the deck — they come back tomorrow for a few seconds, then further apart each time.</p>';
+  h += '<div class="stat"><div class="box"><div class="n">' + (S.prog.streak || 0) + '</div><div class="l">streak</div></div>' +
+    '<div class="box"><div class="n">' + (avg == null ? '—' : avg + '%') + '</div><div class="l">accuracy</div></div>' +
+    '<div class="box"><div class="n">+' + L.earned + '</div><div class="l">coins</div></div></div>';
+  h += '<div class="stack">';
+  h += '<button class="btn primary wide" data-a="call">Call Koe — keep talking</button>';
+  h += '<button class="btn wide" data-a="tab:today">Back to today</button>';
+  h += '<button class="btn quiet wide" data-a="tab:practise">Play a game</button>';
+  h += '</div>';
+  return h;
+}
+
+function complete(L) {
+  if (L.marked) return;
+  L.marked = true;
+  K.markDay(L.n);
+  L.earned += K.coins(10);
+  K.saveExtra();
+  K.render();
+}
+
+function talkScored(fb) {
+  var L = ui.L;
+  if (!L || L.stage !== 'talk') return;
+  var turn = L.day.turns[Math.min(L.ti, L.day.turns.length - 1)];
+  var phrase = K.PHRASES[turn.id].p;
+  var clean = fb.self ? fb.self === 'clean' : (fb.score != null ? fb.score >= 65 : true);
+  L.fb = fb;
+  L.chat.push({ who: 'you', jp: phrase.jp, score: fb.score, self: !!fb.self, verdict: fb.verdict });
+  K.srsUpdate(phrase.id, clean ? 'good' : 'again', K.dayNum(K.today()));
+  if (!clean) {
+    L.chat.push({ who: 'tutor', jp: AGAIN[L.ti % AGAIN.length].jp, en: AGAIN[L.ti % AGAIN.length].en });
+    setTimeout(function () { K.Voice.say(AGAIN[L.ti % AGAIN.length].jp, 0.8); }, 420);
+    K.render();
+    return;
+  }
+  L.earned += K.coins(3);
+  L.chat.push({ who: 'tutor', jp: OK[L.ti % OK.length].jp, en: OK[L.ti % OK.length].en });
+  L.ti += 1;
+  if (L.ti >= L.day.turns.length) {
+    L.stage = 'done';
+    K.render();
+    setTimeout(function () { K.Voice.say(OK[0].jp, 0.85); complete(L); }, 500);
+    return;
+  }
+  K.render();
+  setTimeout(function () { K.Voice.say(L.day.turns[L.ti].cueKana, 0.8); }, 550);
+}
+
+/* ---------------- call screen ---------------- */
+var callTimer = null;
+function startCall() {
+  var n = K.nextDay();
+  var d = K.dayData(n);
+  ui.call = { n: n, day: d, chat: [], ti: 0, listening: false, secs: 0, live: true, done: false };
+  ui.view = 'today';
+  ui.L = ui.L || null;
+  K.Voice.stop();
+  K.render();
+  setTimeout(function () {
+    K.Voice.sayMany([{ text: d.openerKana, rate: .78 }, { text: d.turns[0].cueKana, rate: .78 }], function () {});
+    if (ui.call) ui.call.chat.push({ who: 'tutor', jp: d.opener.jp, en: d.opener.en });
+    K.render();
+  }, 300);
+  if (callTimer) clearInterval(callTimer);
+  callTimer = setInterval(function () {
+    if (!ui.call || !ui.call.live) { clearInterval(callTimer); callTimer = null; return; }
+    ui.call.secs += 1;
+    var el = document.getElementById('calltime');
+    if (el) el.textContent = fmt(ui.call.secs);
+  }, 1000);
+}
+function fmt(s) { return Math.floor(s / 60) + ':' + (s % 60 < 10 ? '0' : '') + (s % 60); }
+function endCall() {
+  if (callTimer) { clearInterval(callTimer); callTimer = null; }
+  K.Voice.stop();
+  ui.call = null;
+  K.render();
+}
+function callMic() {
+  var C = ui.call;
+  if (!C || C.done) return;
+  var turn = C.day.turns[Math.min(C.ti, C.day.turns.length - 1)];
+  var phrase = K.PHRASES[turn.id].p;
+  if (S.extra.micMode === 'record') {
+    if (ui.recState === 'recording') { K.Rec.stop().then(function (u) { ui.recState = u ? 'done' : ''; ui.recUrl = u || ''; K.render(); }); return; }
+    ui.recState = 'recording'; K.render();
+    K.Rec.start().then(function (ok) {
+      if (!ok) { ui.recState = ''; K.render(); return; }
+      setTimeout(function () { if (ui.recState === 'recording') K.Rec.stop().then(function (u) { ui.recState = u ? 'done' : ''; ui.recUrl = u || ''; K.render(); }); }, 4500);
+    });
+    return;
+  }
+  var go = function () {
+    C.listening = true; K.render();
+    K.Mic.listen(function (res) {
+      C.listening = false;
+      if (!res.ok) {
+        K.Mic.fails = (K.Mic.fails || 0) + 1;
+        if (K.Mic.fails >= 2 && S.extra.micMode === 'auto') { S.extra.micMode = 'record'; K.saveExtra(); K.toast('Switched to record-and-compare'); }
+        else K.toast('Did not catch that — try once more');
+        K.render(); return;
+      }
+      K.Mic.fails = 0;
+      var sc = K.scorePhrase(phrase, res.text);
+      if (sc.kanji && sc.score < 45) { C.chat.push({ who: 'you', jp: phrase.jp, score: null }); C.chat.push({ who: 'tutor', jp: 'はい、けっこうです。', en: 'OK, that is fine.' }); C.ti += 1; K.render(); return; }
+      K.noteAcc(sc.score);
+      callScored(C, phrase, sc);
+    });
+  };
+  if (K.Mic.primed || !navigator.mediaDevices) { go(); return; }
+  K.Mic.prime().then(function (ok) { if (!ok) { K.toast('Mic blocked'); K.render(); return; } go(); });
+}
+function callScored(C, phrase, sc) {
+  var clean = sc.score >= 65;
+  C.chat.push({ who: 'you', jp: phrase.jp, score: sc.score, verdict: sc.verdict });
+  K.srsUpdate(phrase.id, clean ? 'good' : 'again', K.dayNum(K.today()));
+  C.ti += 1;
+  if (!clean) {
+    C.chat.push({ who: 'tutor', jp: AGAIN[0].jp, en: 'Sorry, once more?' });
+    setTimeout(function () { K.Voice.say(AGAIN[0].jp, 0.8); }, 350);
+  } else if (C.ti >= C.day.turns.length) {
+    C.done = true;
+    C.chat.push({ who: 'tutor', jp: 'ありがとうございました。またね。', en: 'Thank you. See you.' });
+    K.coins(8); K.saveExtra();
+    setTimeout(function () { K.Voice.say('ありがとうございました。またね。', 0.8); }, 350);
+  } else {
+    C.chat.push({ who: 'tutor', jp: OK[C.ti % OK.length].jp, en: OK[C.ti % OK.length].en });
+    setTimeout(function () { K.Voice.say(C.day.turns[C.ti].cueKana, 0.78); }, 500);
+  }
+  K.render();
+}
+function viewCall() {
+  var C = ui.call;
+  if (!C) return '';
+  var turn = C.day.turns[Math.min(C.ti, C.day.turns.length - 1)];
+  var phrase = K.PHRASES[turn.id].p;
+  var speaking = typeof speechSynthesis !== 'undefined' && speechSynthesis.speaking;
+  var h = '<div class="call">';
+  h += '<div class="who"><div class="avatar">声</div><div class="name">Koe</div><div class="state" id="callstate">' + (C.done ? 'call finished' : 'on a call · <span id="calltime">' + fmt(C.secs) + '</span>') + '</div></div>';
+  h += '<div class="wave' + (speaking || C.listening ? ' on' : '') + '">' + [0, 1, 2, 3, 4, 5, 6, 7, 8].map(function (i) { return '<i style="animation-delay:' + (i * 90) + 'ms"></i>'; }).join('') + '</div>';
+  h += '<div class="cap">' + C.chat.map(function (m) {
+    if (m.who === 'tutor') return '<div class="bub tutor"><span class="jp">' + esc(m.jp) + '</span><span class="en">' + esc(m.en || '') + '</span></div>';
+    return '<div class="bub you"><span class="jp">' + esc(m.jp) + '</span>' + (m.score != null ? '<span class="en">' + m.score + '%</span>' : '') + '</div>';
+  }).join('') + '</div>';
+  if (C.done) {
+    h += '<div class="hint">That was the whole scene. Coins added.</div>';
+    h += '<div class="ctrl"><button class="hang" data-a="endcall" aria-label="End call">✕</button></div>';
+    return h + '</div>';
+  }
+  h += '<div class="hint">Your line: <b style="opacity:.95">' + esc(phrase.jp) + '</b> — ' + esc(phrase.en) + '</div>';
+  h += '<div class="ctrl"><button class="callmic' + (C.listening ? ' listening' : '') + '" data-a="callmic" aria-label="Talk"><svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M12 3.6a3 3 0 0 1 3 3v5a3 3 0 0 1-6 0v-5a3 3 0 0 1 3-3Z" fill="currentColor" stroke="none"/><path d="M6.6 11.4a5.4 5.4 0 0 0 10.8 0M12 17v3.6"/></svg></button>' +
+    '<button class="hang" data-a="endcall" aria-label="End call">✕</button></div>';
+  h += '<div class="hint">Scripted call — Koe follows today\'s scene. Tap the mic and answer out loud.</div>';
+  return h + '</div>';
+}
+
+K.viewTalk = viewTalk;
+K.talkScored = talkScored;
+K.startCall = startCall;
+K.endCall = endCall;
+K.callMic = callMic;
+K.viewCall = viewCall;
+})();
+/* Koe — Part 4: practise games, revise, progress, shop, init. */
+(function () {
+'use strict';
+var K = window.KOE, S = K.state, ui = K.ui;
+var esc = K.esc;
+function shuffle(a) { a = a.slice(); for (var i = a.length - 1; i > 0; i--) { var j = Math.floor(Math.random() * (i + 1)); var t = a[i]; a[i] = a[j]; a[j] = t; } return a; }
+function pool() {
+  var met = K.metPhrases();
+  var d = K.dayData(K.nextDay());
+  var ids = {};
+  met.forEach(function (p) { ids[p.id] = 1; });
+  d.phrases.forEach(function (p) { ids[p.id] = 1; });
+  var out = Object.keys(ids).map(function (id) { return K.PHRASES[id].p; });
+  return out.length >= 5 ? out : K.allPhrases().slice(0, 12);
+}
+function listenFor(phrase, onDone) {
+  var go = function () {
+    K.Mic.listen(function (res) {
+      if (!res.ok) {
+        K.Mic.fails = (K.Mic.fails || 0) + 1;
+        if (K.Mic.fails >= 2 && S.extra.micMode === 'auto') { S.extra.micMode = 'record'; K.saveExtra(); }
+        onDone(null, res.error);
+        return;
+      }
+      K.Mic.fails = 0;
+      onDone(K.scorePhrase(phrase, res.text), null);
+    });
+  };
+  if (K.Mic.primed || !navigator.mediaDevices) { go(); return; }
+  K.Mic.prime().then(function (ok) { if (!ok) onDone(null, 'denied'); else go(); });
+}
+
+/* ---------------- practise ---------------- */
+function viewPractise() {
+  if (ui.game) return viewGame();
+  var h = K.header();
+  h += '<div class="eyebrow">practise</div><h1 class="title">Five minutes of games</h1>';
+  h += '<p class="lede">Everything here uses phrases you have already met. Coins for finishing, and you can spend them in the shop.</p>';
+  h += '<div class="row between" style="margin:0 0 14px"><span class="pill gold">🪙 ' + (S.extra.coins || 0) + ' coins</span><button class="chip" data-a="shop">Shop</button></div>';
+  var games = [
+    ['flash', 'Flashcards', 'Every phrase you have met, with audio'],
+    ['match', 'Match five', 'Pair the Japanese with the English'],
+    ['listen', 'Listen and choose', 'Hear it once, pick the right line'],
+    ['gap', 'Fill the gap', 'One word missing from the phrase']
+  ];
+  h += games.map(function (g) {
+    return '<div class="card tight"><div class="row between"><div><div class="serif" style="font-size:17px">' + g[1] + '</div><div style="font-size:13px;color:var(--ink-soft)">' + g[2] + '</div></div><button class="chip" data-a="game:' + g[0] + '">Play</button></div></div>';
+  }).join('');
+  var p = K.piles();
+  h += '<p class="note">' + p.remembered.length + ' remembered · ' + p.shaky.length + ' shaky · ' + p.learn.length + ' still to learn. The tutor is where you actually talk.</p>';
+  return h;
+}
+
+function openGame(name) {
+  var ps = pool();
+  if (name === 'flash') ui.game = { name: 'flash', pool: shuffle(ps), i: 0, flipped: false };
+  else if (name === 'match') {
+    var five = shuffle(ps).slice(0, 5);
+    var tiles = [];
+    five.forEach(function (p, i) { tiles.push({ p: p, side: 'jp', key: i }); tiles.push({ p: p, side: 'en', key: i }); });
+    ui.game = { name: 'match', tiles: shuffle(tiles), picked: [], solved: [], wrong: false, done: false, five: five };
+  } else if (name === 'listen') {
+    var q = shuffle(ps)[0];
+    var opts = shuffle([q].concat(shuffle(ps.filter(function (x) { return x.id !== q.id; })).slice(0, 3)));
+    ui.game = { name: 'listen', q: q, opts: opts, answered: null, right: 0, rounds: 0, done: false };
+    setTimeout(function () { K.Voice.say(q.kana, .85); }, 250);
+  } else if (name === 'gap') {
+    var q2 = shuffle(ps.filter(function (p) { return p.jp.split(' ').length > 1; }))[0] || shuffle(ps)[0];
+    var words = q2.jp.split(' ');
+    var bi = Math.max(0, Math.floor(words.length / 2));
+    var blank = words[bi];
+    var opts2 = shuffle([blank].concat(shuffle(ps).map(function (p) { return p.jp.split(' ')[0]; }).filter(function (w) { return w !== blank; }).slice(0, 3)));
+    ui.game = { name: 'gap', q: q2, words: words, bi: bi, blank: blank, opts: opts2, answered: null, right: 0, rounds: 0, done: false };
+    setTimeout(function () { K.Voice.say(q2.kana, .85); }, 250);
+  }
+  K.render();
+}
+function viewGame() {
+  var g = ui.game;
+  var h = K.header();
+  h += '<div class="row between" style="margin:0 0 12px"><button class="btn ghost" data-a="game:back">← Back</button><span class="pill gold">🪙 ' + (S.extra.coins || 0) + '</span></div>';
+  if (g.name === 'flash') {
+    var p = g.pool[g.i];
+    h += '<div class="eyebrow">flashcards · ' + (g.i + 1) + ' of ' + g.pool.length + '</div>';
+    h += '<div class="flash" data-a="flip"><div class="face">' + (g.flipped
+      ? '<div><div class="phrase small">' + esc(p.en) + '</div><div class="note">' + esc(p.jp) + '</div></div>'
+      : '<div><div class="phrase small">' + esc(p.jp) + '</div><div class="note">tap to see the meaning</div></div>') + '</div></div>';
+    h += '<div class="spread" style="justify-content:center;margin-top:14px"><button class="chip" data-a="say:' + esc(p.kana) + '">🔊 Hear it</button><button class="chip" data-a="slow:' + esc(p.kana) + '">🐢 Slower</button></div>';
+    h += '<div class="spread" style="justify-content:space-between;margin-top:18px"><button class="btn quiet" data-a="game:prev">← Back</button><button class="btn primary" data-a="game:next">Next →</button></div>';
+    return h;
+  }
+  if (g.name === 'match') {
+    h += '<div class="eyebrow">match five · ' + g.solved.length + ' of 5 pairs</div>';
+    h += '<div class="tiles">' + g.tiles.map(function (t, i) {
+      var gone = g.solved.indexOf(t.key) >= 0;
+      var pick = g.picked.indexOf(i) >= 0;
+      return '<button class="tile' + (gone ? ' gone' : '') + (pick ? ' pick' : '') + '" data-a="tile:' + i + '"><span class="' + (t.side === 'jp' ? 'jp' : '') + '">' + esc(t.side === 'jp' ? t.p.jp : t.p.en) + '</span></button>';
+    }).join('') + '</div>';
+    if (g.done) h += '<div class="card tight" style="margin-top:16px"><div class="row between"><span class="pill">all five paired</span><button class="chip" data-a="game:match">Again</button></div></div>';
+    return h;
+  }
+  if (g.name === 'listen' || g.name === 'gap') {
+    var q = g.q;
+    h += '<div class="eyebrow">' + (g.name === 'listen' ? 'listen and choose' : 'fill the gap') + ' · ' + g.right + ' right of ' + g.rounds + '</div>';
+    if (g.name === 'listen') {
+      h += '<div class="card"><div class="phrase small">' + (g.answered == null ? '🎧' : esc(q.jp)) + '</div><p class="meaning">' + (g.answered == null ? 'what did you hear?' : esc(q.en)) + '</p>' +
+        '<div class="spread" style="justify-content:center;margin-top:6px"><button class="chip" data-a="say:' + esc(q.kana) + '">🔊 Again</button><button class="chip" data-a="slow:' + esc(q.kana) + '">🐢 Slower</button></div></div>';
+    } else {
+      var shown = g.words.map(function (w, i) { return i === g.bi ? '<span style="border-bottom:2px solid var(--green);padding:0 14px">?</span>' : esc(w); }).join(' ');
+      h += '<div class="card"><div class="phrase small">' + shown + '</div><p class="meaning">' + esc(q.en) + '</p>' +
+        '<div class="spread" style="justify-content:center;margin-top:6px"><button class="chip" data-a="say:' + esc(q.kana) + '">🔊 Hear it</button></div></div>';
+    }
+    h += '<div class="opts">' + g.opts.map(function (o, i) {
+      var cls = 'opt';
+      if (g.answered != null) {
+        if (o.id === q.id || o === g.blank) cls += ' right';
+        else if (i === g.answered) cls += ' wrong';
+      }
+      return '<button class="' + cls + '" data-a="opt:' + i + '">' + esc(g.name === 'listen' ? o.en : o) + '</button>';
+    }).join('') + '</div>';
+    if (g.answered != null) {
+      h += '<div class="card tight" style="margin-top:14px"><div class="row between"><span class="pill">' + (g.lastRight ? 'right' : 'not this time') + '</span><button class="chip" data-a="game:nextround">Next →</button></div>' +
+        '<div style="margin-top:8px;font-size:13px;color:var(--ink-soft)">' + esc(q.jp) + ' — ' + esc(q.en) + '</div></div>';
+    }
+    return h;
+  }
+  return h;
+}
+function answerOpt(i) {
+  var g = ui.game;
+  if (!g || g.answered != null) return;
+  g.answered = i; g.rounds += 1;
+  var right;
+  if (g.name === 'listen') { right = g.opts[i].id === g.q.id; if (right) K.Voice.say(g.q.kana, .85); }
+  else { right = g.opts[i] === g.blank; }
+  g.lastRight = right;
+  if (right) { g.right += 1; K.coins(1); }
+  if (g.rounds >= 5 && g.name === 'listen') { K.coins(4); g.done = true; }
+  K.render();
+}
+function pickTile(i) {
+  var g = ui.game;
+  if (!g || g.name !== 'match') return;
+  if (g.solved.indexOf(g.tiles[i].key) >= 0) return;
+  if (g.picked.indexOf(i) >= 0) { g.picked = g.picked.filter(function (x) { return x !== i; }); K.render(); return; }
+  g.picked.push(i);
+  if (g.picked.length === 2) {
+    var a = g.tiles[g.picked[0]], b = g.tiles[g.picked[1]];
+    if (a.key === b.key && a.side !== b.side) {
+      g.solved.push(a.key); g.picked = []; K.Voice.say(a.p.kana, .85);
+      if (g.solved.length === 5) { g.done = true; K.coins(5); }
+    } else {
+      K.render();
+      setTimeout(function () { if (ui.game === g) { g.picked = []; K.render(); } }, 620);
+      return;
+    }
+  }
+  K.render();
+}
+
+/* ---------------- revise ---------------- */
+function viewRevise() {
+  var p = K.piles(), due = K.dueList();
+  var h = K.header();
+  h += '<div class="eyebrow">revision</div><h1 class="title">What stuck, what slipped</h1>';
+  h += '<p class="lede">Every phrase you have met is in one of three piles. Shaky ones come back sooner each time you miss them.</p>';
+  h += '<div class="stat"><div class="box"><div class="n">' + p.remembered.length + '</div><div class="l">remembered</div></div>' +
+    '<div class="box"><div class="n">' + p.shaky.length + '</div><div class="l">shaky</div></div>' +
+    '<div class="box"><div class="n">' + p.learn.length + '</div><div class="l">to learn</div></div></div>';
+  if (ui.drill) { h += viewDrill(); return h; }
+  if (due.length) h += '<button class="btn primary wide" data-a="drill" style="margin-bottom:14px">Drill ' + due.length + ' due phrase' + (due.length > 1 ? 's' : '') + '</button>';
+  else if (p.shaky.length) h += '<button class="btn primary wide" data-a="drill" style="margin-bottom:14px">Drill ' + p.shaky.length + ' shaky phrase' + (p.shaky.length > 1 ? 's' : '') + '</button>';
+  else h += '<div class="empty">Nothing due right now. Do today\'s lesson and they will start coming back.</div>';
+  if (p.shaky.length) {
+    h += '<div class="eyebrow">shaky</div><div class="card tight"><ul class="plist">' + p.shaky.slice(0, 12).map(function (id) {
+      var p2 = K.PHRASES[id].p;
+      return '<li><span class="jp">' + esc(p2.jp) + '</span><span class="en">' + esc(p2.en) + '</span></li>';
+    }).join('') + '</ul></div>';
+  }
+  if (p.remembered.length) {
+    h += '<div class="eyebrow">remembered</div><div class="card tight"><ul class="plist">' + p.remembered.slice(0, 12).map(function (id) {
+      var p3 = K.PHRASES[id].p;
+      return '<li><span class="jp">' + esc(p3.jp) + '</span><span class="en">' + esc(p3.en) + '</span></li>';
+    }).join('') + '</ul></div>';
+  }
+  return h;
+}
+function startDrill() {
+  var list = K.dueList();
+  if (!list.length) list = K.piles().shaky.slice(0, 8);
+  if (!list.length) return;
+  ui.drill = { list: list.slice(0, 10), i: 0, fb: null, earned: 0 };
+  K.render();
+}
+function viewDrill() {
+  var D = ui.drill;
+  if (D.i >= D.list.length) {
+    var h = '<div class="card"><div class="serif" style="font-size:20px">Drill done</div><p class="note" style="text-align:left">' + D.list.length + ' phrases back in the deck, scheduled further out. +' + D.earned + ' coins.</p>' +
+      '<button class="btn primary wide" data-a="drill:end" style="margin-top:10px">Done</button></div>';
+    return h;
+  }
+  var p = K.PHRASES[D.list[D.i]].p;
+  var h2 = '<div class="card"><div class="eyebrow" style="margin-top:0">drill · ' + (D.i + 1) + ' of ' + D.list.length + '</div>';
+  h2 += '<div class="phrase small" style="margin-top:6px">' + esc(p.jp) + '</div><p class="meaning">' + esc(p.en) + '</p>';
+  h2 += '<div class="spread" style="justify-content:center;margin-top:8px"><button class="chip" data-a="say:' + esc(p.kana) + '">🔊 Hear it</button><button class="chip" data-a="slow:' + esc(p.kana) + '">🐢 Slower</button></div>';
+  h2 += K.micButton(S.extra.micMode === 'record' ? 'tap to record' : 'tap and say it');
+  if (ui.recState === 'done' && ui.recUrl) h2 += '<div class="spread" style="justify-content:center"><button class="chip" data-a="play:rec">▶ your voice</button><button class="chip" data-a="play:model:' + esc(p.kana) + '">▶ Koe</button></div>';
+  h2 += K.scoreCard(D.fb, p);
+  h2 += '<div class="spread" style="justify-content:space-between;margin-top:14px"><button class="btn quiet" data-a="drill:no">Not yet</button><button class="btn primary" data-a="drill:next">Next</button></div>';
+  return h2 + '</div>';
+}
+
+/* ---------------- progress ---------------- */
+function viewProgress() {
+  var p = K.piles(), done = Object.keys(S.prog.done).length;
+  var acc = S.extra.acc || [];
+  var avg = acc.length ? Math.round(acc.reduce(function (a, b) { return a + b; }, 0) / acc.length) : null;
+  var h = K.header();
+  h += '<div class="eyebrow">progress</div><h1 class="title">You, so far</h1>';
+  h += '<div class="stat"><div class="box"><div class="n">' + (S.prog.streak || 0) + '</div><div class="l">day streak</div></div>' +
+    '<div class="box"><div class="n">' + done + '</div><div class="l">days done</div></div>' +
+    '<div class="box"><div class="n">' + p.remembered.length + '</div><div class="l">remembered</div></div></div>';
+  h += '<div class="card tight"><div class="row between"><span>Plan started</span><b>' + esc(K.shortDate(S.prog.start || K.today())) + '</b></div>' +
+    '<div class="row between" style="margin-top:8px"><span>Deadline</span><b>30 Jan · ' + K.daysToDeadline() + ' days</b></div>' +
+    '<div class="row between" style="margin-top:8px"><span>Phrases met</span><b>' + K.metPhrases().length + ' of ' + K.allPhrases().length + '</b></div>' +
+    '<div class="row between" style="margin-top:8px"><span>Average accuracy</span><b>' + (avg == null ? '—' : avg + '%') + '</b></div>' +
+    '<div class="row between" style="margin-top:8px"><span>Coins</span><b>🪙 ' + (S.extra.coins || 0) + '</b></div></div>';
+  if (avg != null) h += '<div class="bar" style="margin:0 0 16px"><i style="width:' + Math.min(100, avg) + '%"></i></div>';
+  h += '<div class="eyebrow">the 35 days</div><div class="grid35">' + K.DAYS.map(function (d) {
+    var cls = 'd35' + (K.isDone(d.n) ? ' done' : (d.n === K.nextDay() ? ' today' : ''));
+    return '<div class="' + cls + '">' + d.n + '</div>';
+  }).join('') + '</div>';
+  h += '<div class="eyebrow">device</div><div class="card tight">';
+  h += '<div class="row between"><span style="font-size:14px">Live tutor key</span><button class="chip" data-a="settings">' + (window.KOE.getKey && window.KOE.getKey() ? 'set ✓' : 'add') + '</button></div>';
+  h += '<div class="row between" style="margin-top:10px"><span style="font-size:14px">Voice scoring</span><b style="font-size:14px">' + (S.extra.micMode === 'record' ? 'record & compare' : K.Mic.supported ? 'on' : 'unavailable') + '</b></div>';
+  if (S.extra.micMode === 'record') h += '<button class="btn wide" style="margin-top:10px" data-a="mic:retry">Try voice scoring again</button>';
+  h += '<div style="font-size:12px;color:var(--ink-soft);margin-top:10px;line-height:1.45">Progress stays on this device. iPhone Safari has a known bug with speech scoring, so Koe falls back to recording you and letting you mark it — that always works.</div>';
+  h += '</div>';
+  h += '<div class="spread" style="margin-top:6px"><button class="btn wide" data-a="shop">Shop · 🪙 ' + (S.extra.coins || 0) + '</button></div>';
+  return h;
+}
+
+/* ---------------- shop ---------------- */
+var ITEMS = [
+  { id: 'theme:matcha', name: 'Matcha skin', sub: 'soft green paper', price: 40, kind: 'theme', v: 'matcha', sw: '#eef1e6' },
+  { id: 'theme:sakura', name: 'Sakura skin', sub: 'warm pink paper', price: 40, kind: 'theme', v: 'sakura', sw: '#f8eeea' },
+  { id: 'theme:ink', name: 'Night ink skin', sub: 'dark, for bedtime drills', price: 60, kind: 'theme', v: 'ink', sw: '#22262b' },
+  { id: 'voice:bright', name: "Koe's bright voice", sub: 'a touch higher', price: 30, kind: 'voice', v: 1.15, sw: '#f0e7d6' },
+  { id: 'voice:low', name: "Koe's low voice", sub: 'slower and warmer', price: 30, kind: 'voice', v: 0.85, sw: '#e7ddd0' }
+];
+function viewShop() {
+  var h = K.header();
+  h += '<div class="row between" style="margin:0 0 6px"><button class="btn ghost" data-a="back">← Back</button><span class="pill gold">🪙 ' + (S.extra.coins || 0) + ' coins</span></div>';
+  h += '<div class="eyebrow">shop</div><h1 class="title">Spend your coins</h1>';
+  h += '<p class="lede">Everything is cosmetic and everything is free — coins come from lessons, games and drills. No money, ever.</p>';
+  h += '<div class="card">' + ITEMS.map(function (it) {
+    var owned = (S.extra.owned || []).indexOf(it.id) >= 0;
+    var on = it.kind === 'theme' ? S.extra.theme === it.v : (S.extra.voice === it.v);
+    var btn = owned ? (on ? '<span class="pill">on</span>' : '<button class="chip" data-a="use:' + it.id + '">Use</button>')
+      : '<button class="chip" data-a="buy:' + it.id + '">🪙 ' + it.price + '</button>';
+    return '<div class="item"><div class="row" style="gap:12px"><span class="swatch" style="background:' + it.sw + '"></span><div><div class="nm">' + esc(it.name) + '</div><div class="sub">' + esc(it.sub) + '</div></div></div>' + btn + '</div>';
+  }).join('') + '</div>';
+  h += '<p class="note">Coins: +2 a phrase, +3 a line in the conversation, +10 for finishing a day, +1 to +5 in games and drills.</p>';
+  return h;
+}
+function buyItem(id) {
+  var it = ITEMS.filter(function (x) { return x.id === id; })[0];
+  if (!it) return;
+  if ((S.extra.owned || []).indexOf(id) >= 0) { useItem(id); return; }
+  if ((S.extra.coins || 0) < it.price) { K.toast('Not enough coins yet'); return; }
+  K.coins(-it.price);
+  S.extra.owned = (S.extra.owned || []).concat([id]);
+  K.saveExtra();
+  useItem(id);
+  K.toast('Bought · ' + it.name);
+}
+function useItem(id) {
+  var it = ITEMS.filter(function (x) { return x.id === id; })[0];
+  if (!it) return;
+  if (it.kind === 'theme') S.extra.theme = it.v;
+  if (it.kind === 'voice') { S.extra.voice = it.v; window.KOE_PITCH = it.v; }
+  K.saveExtra();
+  K.render();
+}
+
+/* ---------------- boot ---------------- */
+K.viewPractise = viewPractise;
+K.viewRevise = viewRevise;
+K.viewProgress = viewProgress;
+K.viewShop = viewShop;
+K.openGame = openGame;
+K.answerOpt = answerOpt;
+K.pickTile = pickTile;
+K.buyItem = buyItem;
+K.useItem = useItem;
+K.startDrill = startDrill;
+K.listenFor = listenFor;
+
+/* extra click actions that live in this part */
+document.addEventListener('click', function (ev) {
+  var el = ev.target.closest ? ev.target.closest('[data-a]') : null;
+  if (!el) return;
+  var a = el.getAttribute('data-a'), parts = a.split(':'), arg = parts.slice(1).join(':');
+  if (parts[0] === 'game') {
+    if (arg === 'back') { ui.game = null; K.render(); return; }
+    if (arg === 'next') { ui.game.i = (ui.game.i + 1) % ui.game.pool.length; ui.game.flipped = false; K.render(); return; }
+    if (arg === 'prev') { ui.game.i = (ui.game.i - 1 + ui.game.pool.length) % ui.game.pool.length; ui.game.flipped = false; K.render(); return; }
+    if (arg === 'nextround') { var name = ui.game.name; openGame(name); return; }
+    if (arg === 'match') { openGame('match'); return; }
+  }
+  if (parts[0] === 'drill') {
+    if (arg === 'end') { ui.drill = null; K.render(); return; }
+    if (arg === 'next' || arg === 'no') {
+      var D = ui.drill; if (!D) return;
+      var id = D.list[D.i];
+      K.srsUpdate(id, arg === 'next' ? 'good' : 'again', K.dayNum(K.today()));
+      if (arg === 'next') D.earned += K.coins(1);
+      D.i += 1; D.fb = null; ui.recState = ''; ui.recUrl = ''; K.render(); return;
+    }
+  }
+});
+
+window.KOE_PITCH = S.extra.voice || 1;
+
+K.init = function () {
+  document.documentElement.setAttribute('data-theme', S.extra.theme || 'cream');
+  K.Voice.init();
+  if (!S.prog.start) { S.prog.start = K.today(); K.saveProg(); }
+  K.render();
+  window.addEventListener('beforeunload', function () { K.Voice.stop(); });
+};
+K.init();
+})();
+/* Koe — Part 5: settings + live Gemini tutor. */
+(function () {
+'use strict';
+var K = window.KOE, S = K.state, ui = K.ui;
+var esc = K.esc;
+var KEY_LS = 'koe.key.v1';
+function getKey() { try { return localStorage.getItem(KEY_LS) || ''; } catch (e) { return ''; } }
+function setKey(v) { try { if (v) localStorage.setItem(KEY_LS, v); else localStorage.removeItem(KEY_LS); } catch (e) {} }
+
+var SYS = [
+  'You are Koe, a warm Japanese tutor for a total beginner who is learning for a trip to Japan (she is a native English speaker from Hong Kong).',
+  'Reply in EXACTLY this shape, three lines, nothing else:',
+  'JP: <one short natural Japanese line, beginner level, romaji-free>',
+  'EN: <plain English meaning of that line>',
+  'TIP: <one short practical tip in English, or leave empty>',
+  'Rules: Japanese must be short (under 12 syllables), polite form, and use words a beginner already meets (greetings, numbers, please/thank you, where is, how much, this/that).',
+  'Keep the scene going: react to what she says, ask one simple question back. Never write more than one Japanese line per reply.',
+  'If she writes in English, answer in Japanese and gloss it. If she makes a mistake, put the fix in TIP, kindly and briefly.'
+].join(' ');
+
+var FALLBACK_MODELS = ['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-2.5-flash-lite'];
+
+function ask(history, cb) {
+  var key = getKey();
+  if (!key) { cb('nokey', null); return; }
+  var model = (S.extra.model || FALLBACK_MODELS[0]).trim();
+  var tryList = [model].concat(FALLBACK_MODELS.filter(function (m) { return m !== model; }));
+  var attempt = function (i) {
+    if (i >= tryList.length) { cb('No model answered. Check the key or the model name in settings.', null); return; }
+    var m = tryList[i];
+    fetch('https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(m) + ':generateContent?key=' + encodeURIComponent(key), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: SYS }] },
+        contents: history,
+        generationConfig: { temperature: 0.85, maxOutputTokens: 240, topP: 0.95 }
+      })
+    }).then(function (r) {
+      return r.json().then(function (j) { return { ok: r.ok, status: r.status, j: j }; });
+    }).then(function (res) {
+      var j = res.j || {};
+      if (j.error) {
+        var msg = j.error.message || 'error';
+        if (/not found|not supported|does not exist|invalid model/i.test(msg)) { attempt(i + 1); return; }
+        cb(msg, null); return;
+      }
+      var cand = (j.candidates || [])[0];
+      var text = cand && cand.content && cand.content.parts ? cand.content.parts.map(function (p) { return p.text || ''; }).join('') : '';
+      if (!text) { cb('Empty reply from the model.', null); return; }
+      cb(null, text);
+    }).catch(function (e) { cb('Could not reach Google: ' + (e && e.message ? e.message : 'network'), null); });
+  };
+  attempt(0);
+}
+
+function parseReply(text) {
+  var jp = '', en = '', tip = '';
+  text.split(/\n+/).forEach(function (line) {
+    var m = line.match(/^\s*(JP|EN|TIP)\s*:\s*(.*)$/i);
+    if (m) {
+      if (m[1].toUpperCase() === 'JP') jp = m[2];
+      if (m[1].toUpperCase() === 'EN') en = m[2];
+      if (m[1].toUpperCase() === 'TIP') tip = m[2];
+    } else if (!jp && /[\u3040-\u30ff\u4e00-\u9fff]/.test(line)) { jp = line.trim(); }
+    else if (!en && line.trim()) { en = line.trim(); }
+  });
+  if (!jp) jp = text.trim();
+  return { jp: jp.replace(/^["“]|["”]$/g, ''), en: en, tip: tip };
+}
+
+function startLive() {
+  var d = K.dayData(K.nextDay());
+  ui.view = 'live';
+  ui.live = {
+    n: d.n, day: d, msgs: [], busy: false, err: '',
+    chat: [{ who: 'tutor', jp: d.opener.jp, en: d.opener.en }],
+    sys: 'You are at ' + d.scenario + '. The learner is practising: ' + d.title + '.'
+  };
+  K.render();
+  setTimeout(function () { K.Voice.say(d.openerKana, .8); }, 250);
+}
+
+function sendLive(text) {
+  var L = ui.live;
+  if (!L || !text || L.busy) return;
+  L.chat.push({ who: 'you', jp: text });
+  L.msgs.push({ role: 'user', parts: [{ text: text }] });
+  L.busy = true; L.err = '';
+  K.render();
+  ask(L.msgs, function (err, reply) {
+    L.busy = false;
+    if (err) {
+      if (err === 'nokey') L.err = 'Add your free Google AI Studio key in settings to switch the live tutor on.';
+      else L.err = err;
+      K.render(); return;
+    }
+    var p = parseReply(reply);
+    L.chat.push({ who: 'tutor', jp: p.jp, en: p.en, tip: p.tip });
+    L.msgs.push({ role: 'model', parts: [{ text: reply }] });
+    K.render();
+    if (p.jp) K.Voice.say(p.jp, .8);
+  });
+}
+
+function viewLive() {
+  var L = ui.live;
+  if (!L) return K.header();
+  var h = K.header();
+  h += '<div class="row between" style="margin:0 0 8px"><button class="btn ghost" data-a="live:end">← Back</button><span class="pill">' + (getKey() ? 'live tutor' : 'needs a key') + '</span></div>';
+  h += '<div class="eyebrow">live tutor · ' + esc(L.day.scenario) + '</div>';
+  h += '<div class="card"><div class="chat">' + L.chat.map(function (m) {
+    if (m.who === 'tutor') return '<div class="bub tutor"><span class="tag">Koe</span><span class="jp">' + esc(m.jp) + '</span>' + (m.en ? '<span class="en">' + esc(m.en) + '</span>' : '') + (m.tip ? '<span class="en" style="opacity:.9">💡 ' + esc(m.tip) + '</span>' : '') + '</div>';
+    return '<div class="bub you"><span class="tag">you</span><span class="jp">' + esc(m.jp) + '</span></div>';
+  }).join('') + (L.busy ? '<div class="typing">Koe is thinking…</div>' : '') + '</div></div>';
+  if (L.err) h += '<div class="banner"><span>⚠️</span><span>' + esc(L.err) + '</span></div>';
+  h += '<div class="card tight"><div class="row" style="gap:8px"><input id="livein" type="text" placeholder="say it or type it…" style="flex:1;min-width:0;padding:12px 14px;border-radius:12px;border:1px solid var(--line);background:var(--page);font-size:15px;color:var(--ink)" />' +
+    '<button class="chip" data-a="live:send">Send</button></div>' +
+    '<div class="spread" style="margin-top:10px;justify-content:center"><button class="chip" data-a="live:mic">🎤 speak</button><button class="chip" data-a="live:hear">🔊 hear that again</button></div></div>';
+  h += '<p class="note">Koe writes a short Japanese line, says it out loud, and you answer. Key stays on this device.</p>';
+  return h;
+}
+
+function viewSettings() {
+  var h = K.header();
+  h += '<div class="row between" style="margin:0 0 8px"><button class="btn ghost" data-a="back">← Back</button></div>';
+  h += '<div class="eyebrow">settings</div><h1 class="title">The live tutor</h1>';
+  h += '<p class="lede">Koe works without a key — the scripted lessons and calls. With a free Google AI Studio key, the tutor becomes a real conversation partner that answers anything.</p>';
+  h += '<div class="card">';
+  h += '<div style="font-size:13px;color:var(--ink-soft);line-height:1.5;margin-bottom:12px">1. Open <b>aistudio.google.com/apikey</b> and sign in with Google.<br>2. Tap <b>Create API key</b> — free, no card.<br>3. Paste it here. It is saved only in this browser, on this device, and only ever sent to Google\'s API.</div>';
+  h += '<div class="stack"><input id="keyin" type="password" autocomplete="off" spellcheck="false" placeholder="paste your API key" value="' + esc(getKey() ? '••••••••••••' + getKey().slice(-4) : '') + '" style="padding:13px 14px;border-radius:12px;border:1px solid var(--line);background:var(--page);font-size:15px;color:var(--ink)" />';
+  h += '<div class="row" style="gap:8px"><input id="modelin" type="text" value="' + esc(S.extra.model || 'gemini-3.5-flash-lite') + '" placeholder="model" style="flex:1;min-width:0;padding:12px 14px;border-radius:12px;border:1px solid var(--line);background:var(--page);font-size:14px;color:var(--ink)" /><button class="chip" data-a="settings:save">Save</button></div>';
+  h += '<div class="row" style="gap:8px"><button class="btn wide" data-a="settings:clear">Remove key</button><button class="btn primary wide" data-a="settings:test">Test it</button></div>';
+  h += '</div>';
+  if (ui.keyMsg) h += '<div class="banner" style="margin-top:12px"><span>🔑</span><span>' + esc(ui.keyMsg) + '</span></div>';
+  h += '</div>';
+  h += '<div class="card tight"><div class="row between"><span style="font-size:14px">Voice scoring</span><b style="font-size:14px">' + (S.extra.micMode === 'record' ? 'record & compare' : K.Mic.supported ? 'on' : 'unavailable') + '</b></div>' +
+    (S.extra.micMode === 'record' ? '<button class="btn wide" style="margin-top:10px" data-a="mic:retry">Try voice scoring again</button>' : '') +
+    '<div style="font-size:12px;color:var(--ink-soft);margin-top:10px;line-height:1.45">iPhone Safari has a known bug where speech scoring goes deaf after the first try. When that happens Koe switches to record-and-compare: it records you, plays your voice next to its own, and you mark it. That always works.</div></div>';
+  h += '<p class="note">No key? Everything else still works: lessons, calls, games, coins, streaks.</p>';
+  return h;
+}
+
+document.addEventListener('click', function (ev) {
+  var el = ev.target.closest ? ev.target.closest('[data-a]') : null;
+  if (!el) return;
+  var a = el.getAttribute('data-a'), parts = a.split(':'), arg = parts.slice(1).join(':');
+  if (parts[0] === 'settings') {
+    if (arg === 'save') {
+      var ki = document.getElementById('keyin'), mi = document.getElementById('modelin');
+      var v = ki ? ki.value.trim() : '';
+      if (v && v.indexOf('••') !== 0) setKey(v);
+      if (mi && mi.value.trim()) { S.extra.model = mi.value.trim(); K.saveExtra(); }
+      ui.keyMsg = getKey() ? 'Saved. The live tutor is on.' : 'Key removed.';
+      K.render(); return;
+    }
+    if (arg === 'clear') { setKey(''); ui.keyMsg = 'Key removed from this device.'; K.render(); return; }
+    if (arg === 'test') {
+      ui.keyMsg = 'Testing…';
+      K.render();
+      ask([{ role: 'user', parts: [{ text: 'Say hello to me in Japanese.' }] }], function (err, txt) {
+        ui.keyMsg = err ? ('Did not work: ' + err) : ('Working. Koe says: ' + parseReply(txt).jp);
+        K.render();
+      });
+      return;
+    }
+  }
+  if (parts[0] === 'live') {
+    if (arg === 'end') { K.Voice.stop(); ui.view = 'today'; ui.live = null; K.render(); return; }
+    if (arg === 'send') {
+      var inp = document.getElementById('livein');
+      var txt = inp ? inp.value.trim() : '';
+      if (txt) { inp.value = ''; sendLive(txt); }
+      return;
+    }
+    if (arg === 'hear') {
+      var L = ui.live;
+      if (!L) return;
+      for (var i = L.chat.length - 1; i >= 0; i--) if (L.chat[i].who === 'tutor') { K.Voice.say(L.chat[i].jp, .8); return; }
+      return;
+    }
+    if (arg === 'mic') {
+      var go = function () {
+        ui.liveListening = true; K.render();
+        K.Mic.listen(function (res) {
+          ui.liveListening = false;
+          if (!res.ok) { K.toast('Did not catch that'); K.render(); return; }
+          sendLive(res.text);
+        });
+      };
+      if (K.Mic.primed || !navigator.mediaDevices) { go(); return; }
+      K.Mic.prime().then(function (ok) { if (!ok) { K.toast('Mic blocked'); K.render(); return; } go(); });
+      return;
+    }
+  }
+});
+
+K.startLive = startLive;
+K.viewLive = viewLive;
+K.viewSettings = viewSettings;
+K.getKey = getKey;
+})();
