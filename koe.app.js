@@ -1323,10 +1323,10 @@ var PROVIDERS = {
     full: 'OpenRouter',
     get: 'https://openrouter.ai/keys',
     hint: 'Open <b>openrouter.ai/keys</b>, sign up with Google, tap <b>Create key</b>. Free, no card. Models ending in <b>:free</b> cost nothing.',
-    warn: 'Works in Hong Kong. Free models are shared, so replies can be a little slower when it is busy.',
+    warn: 'Works in Hong Kong. The free models are shared with everyone, so Koe tries a few of them and uses whichever answers first.',
     ph: 'sk-or-v1-…',
-    model: 'openrouter/free',
-    fallbacks: ['openrouter/free']
+    model: 'google/gemma-4-31b-it:free',
+    fallbacks: ['google/gemma-4-31b-it:free', 'google/gemma-4-26b-a4b-it:free', 'liquid/lfm-3-1.7b:free', 'recursive/flint-v1.1:free', 'nvidia/nemotron-3.5-lightning:free', 'openrouter/free']
   }
 };
 
@@ -1351,8 +1351,10 @@ function setKey(v, p) {
 }
 function modelFor(p) {
   p = p || prov();
-  var m = (S.extra.models && S.extra.models[p]) || '';
-  return (m || provDef(p).model).trim();
+  var m = ((S.extra.models && S.extra.models[p]) || '').trim();
+  // an older build could save the auto-router, which often answers with nothing: use the named default instead
+  if (p === 'openrouter' && m === 'openrouter/free') m = '';
+  return m || provDef(p).model;
 }
 function setModel(m, p) {
   p = p || prov();
@@ -1415,6 +1417,35 @@ function callGemini(key, model, history, cb) {
 
 function openAIBase(p) { return p === 'groq' ? 'https://api.groq.com/openai/v1' : 'https://openrouter.ai/api/v1'; }
 
+function flatText(c) {
+  if (!c) return '';
+  if (typeof c === 'string') return c;
+  if (Object.prototype.toString.call(c) === '[object Array]') {
+    return c.map(function (x) { return typeof x === 'string' ? x : ((x && (x.text || x.content)) || ''); }).join('');
+  }
+  if (typeof c === 'object') return c.text || c.content || '';
+  return String(c);
+}
+
+// some free models think out loud in a "reasoning" field and leave "content" empty;
+// if the answer shape is in there, keep it instead of losing the reply
+function salvageReasoning(r) {
+  if (!r || typeof r !== 'string') return '';
+  var jp = r.match(/JP\s*[:：]\s*([^\n]+)/i);
+  if (!jp) return '';
+  var en = r.match(/EN\s*[:：]\s*([^\n]+)/i);
+  var tip = r.match(/TIP\s*[:：]\s*([^\n]+)/i);
+  return 'JP: ' + jp[1].trim() + (en ? '\nEN: ' + en[1].trim() : '') + (tip ? '\nTIP: ' + tip[1].trim() : '');
+}
+
+// on OpenRouter's shared free pool a model can be busy, gone, or answer with nothing.
+// all of those mean "try the next free model", not "give up"
+function retryModel(status, msg, p) {
+  if (status === 404) return true;
+  if (p === 'openrouter') return status === 402 || status === 429 || status >= 500 || /model|busy|rate|overload|capacity|temporar/i.test(msg || '');
+  return /model/i.test(msg || '');
+}
+
 function openAIHeaders(p, key) {
   var h = { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key };
   if (p === 'openrouter') {
@@ -1434,19 +1465,25 @@ function callOpenAI(p, key, model, history, cb) {
   fetch(openAIBase(p) + '/chat/completions', {
     method: 'POST',
     headers: openAIHeaders(p, key),
-    body: JSON.stringify({ model: model, messages: msgs, temperature: 0.85, max_tokens: 240 })
+    body: JSON.stringify({ model: model, messages: msgs, temperature: 0.85, max_tokens: (p === 'groq' ? 240 : 700) })
   }).then(function (r) {
     return r.json().then(function (j) { return { ok: r.ok, status: r.status, j: j }; });
   }).then(function (res) {
     var j = res.j || {};
     if (!res.ok || j.error) {
       var m = errText(res.status, j);
-      cb({ status: res.status, msg: m, model: res.status === 404 || /model/i.test(m) }, null);
+      cb({ status: res.status, msg: m, model: retryModel(res.status, m, p) }, null);
       return;
     }
     var ch = (j.choices || [])[0];
-    var text = ch && ch.message ? (ch.message.content || '') : '';
-    if (!text) { cb({ status: res.status, msg: 'Empty reply from the model.' }, null); return; }
+    var mess = (ch && ch.message) || {};
+    var text = flatText(mess.content).trim();
+    if (!text) text = salvageReasoning(mess.reasoning);
+    if (!text) {
+      var why = (ch && ch.finish_reason === 'length') ? 'That model ran out of room before it answered.' : 'Empty reply from the model.';
+      cb({ status: res.status, msg: why, model: p === 'openrouter', empty: true }, null);
+      return;
+    }
     cb(null, text);
   }).catch(function (e) {
     cb({ status: 0, msg: 'Could not reach ' + provDef(p).full + ': ' + ((e && e.message) || 'network') }, null);
@@ -1457,12 +1494,16 @@ function ask(history, cb) {
   var p = prov(), key = getKey(p);
   if (!key) { cb('nokey', null); return; }
   var list = [modelFor(p)].concat(provDef(p).fallbacks.filter(function (m) { return m !== modelFor(p); }));
-  var i = 0;
+  var i = 0, last = null;
   var next = function () {
-    if (i >= list.length) { cb('No model answered. Open settings, tap Test it, then try again.', null); return; }
+    if (i >= list.length) {
+      if (last && last.status === 429) cb('Every free model is busy right now (they are shared with everyone). Give it a minute and try again.', null);
+      else cb('No model answered just now. Open settings, tap Test it to switch models, then try again.', null);
+      return;
+    }
     var m = list[i++];
     var done = function (err, txt) {
-      if (err && err.model) { next(); return; }
+      if (err && err.model) { last = err; next(); return; }
       if (err) { cb(err.msg || 'Request failed.', null); return; }
       cb(null, txt);
     };
@@ -1528,7 +1569,7 @@ function pickModel(ids, p) {
   var prefs = provDef(p).fallbacks, i;
   for (i = 0; i < prefs.length; i++) { if (ids.indexOf(prefs[i]) !== -1) return prefs[i]; }
   if (p === 'openrouter') {
-    var free = ids.filter(function (id) { return /:free$/.test(id) && !/vision|audio|image/.test(id); });
+    var free = ids.filter(function (id) { return /:free$/.test(id) && !/vision|audio|image|lyria|toolcall|reasoning|omni/i.test(id); });
     if (free.length) return free[0];
     if (ids.indexOf('openrouter/free') !== -1) return 'openrouter/free';
   }
@@ -1545,19 +1586,36 @@ function testKey(cb) {
   if (!key) { cb('Paste a key first, then tap Test it.'); return; }
   listModels(p, key, function (err, ids) {
     if (err) { cb('Did not work: ' + err); return; }
-    var m = pickModel(ids, p);
-    if (m) setModel(m, p);
-    var model = m || modelFor(p);
+    var picked = pickModel(ids, p);
+    var list = [];
+    [picked].concat(provDef(p).fallbacks).forEach(function (m) {
+      if (m && list.indexOf(m) === -1 && (!ids.length || ids.indexOf(m) !== -1)) list.push(m);
+    });
+    if (!list.length && picked) list.push(picked);
     var hist = [{ role: 'user', parts: [{ text: 'Say hello to me in Japanese.' }] }];
-    var done = function (e2, txt) {
-      if (e2) {
-        if (e2.status === 401 || e2.status === 403 || e2.status === 402) { cb('Did not work: ' + (e2.msg || e2)); return; }
-        cb('The key was read, but the model did not answer: ' + (e2.msg || e2)); return;
+    var i = 0, last = null;
+    var next = function () {
+      if (i >= list.length) {
+        if (last && (last.status === 401 || last.status === 403 || last.status === 402)) { cb('Did not work: ' + (last.msg || last)); return; }
+        if (last && last.status === 429) { cb('Your key works, but every free model is busy right now (they are shared). Wait a minute and tap Test it again.'); return; }
+        cb('The key was read, but no free model answered (' + ((last && last.msg) || 'empty reply') + '). Tap Test it again in a minute.');
+        return;
       }
-      cb(null, 'Working — ' + provDef(p).full + ' · ' + model + '. Koe says: ' + parseReply(txt).jp);
+      var model = list[i++];
+      var done = function (e2, txt) {
+        if (e2) {
+          last = e2;
+          if (e2.model) { next(); return; }
+          cb('Did not work: ' + (e2.msg || e2));
+          return;
+        }
+        setModel(model, p);
+        cb(null, 'Working — ' + provDef(p).full + ' · ' + model + '. Koe says: ' + parseReply(txt).jp);
+      };
+      if (p === 'gemini') callGemini(key, model, hist, done);
+      else callOpenAI(p, key, model, hist, done);
     };
-    if (p === 'gemini') callGemini(key, model, hist, done);
-    else callOpenAI(p, key, model, hist, done);
+    next();
   });
 }
 
