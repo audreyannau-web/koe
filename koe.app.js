@@ -2171,8 +2171,8 @@ function voicedRuns(env) {
   var r = env.rms, dt = env.dt, i, peak = 0;
   for (i = 0; i < r.length; i++) if (r[i] > peak) peak = r[i];
   if (peak < 0.005) return { peak: peak, runs: [], quiet: true, noise: 0 };
-  var noise = median(r);
-  var thr = Math.max(peak * 0.08, noise * 1.7);
+  var noise = pctOf(r, 0.15);
+  var thr = Math.min(Math.max(peak * 0.09, noise * 1.5), peak * 0.32);
   var runs = [], start = -1;
   for (i = 0; i < r.length; i++) {
     if (r[i] >= thr) { if (start < 0) start = i; }
@@ -2190,7 +2190,7 @@ function voicedRuns(env) {
 function analyse(data, sr, beats) {
   var env = envelope(data, sr);
   var v = voicedRuns(env);
-  var out = { ok: false, beats: beats || 0, quiet: !!v.quiet, peak: v.peak, voiced: 0, gaps: 0, sounds: 0, exp: Math.max(0.4, (beats || 5) * 0.13) };
+  var out = { ok: false, beats: beats || 0, quiet: !!v.quiet, peak: v.peak, voiced: 0, gaps: 0, sounds: 0, dur: 0, cv: 0, even: 0, pitch: null, flat: null, ratio: 0, air: 0, flow: 0, score: 0, exp: Math.max(0.4, (beats || 5) * 0.13) };
   if (!v.runs.length) return out;
   var i, dt = env.dt;
   var voiced = 0, gaps = 0;
