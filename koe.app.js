@@ -404,6 +404,7 @@ var Rec = {
       if (!self.mr || self.mr.state === 'inactive') { res(null); return; }
       self.mr.onstop = function () {
         var blob = new Blob(self.chunks, { type: self.chunks[0] ? self.chunks[0].type : 'audio/mp4' });
+        self.blob = blob;
         if (self.url) URL.revokeObjectURL(self.url);
         self.url = URL.createObjectURL(blob);
         if (self.stream) { self.stream.getTracks().forEach(function (t) { t.stop(); }); self.stream = null; }
@@ -2260,8 +2261,12 @@ function extFor(t) {
   if (/ogg/.test(t)) return 'ogg';
   return 'm4a';
 }
+function audioBlob(url) {
+  if (K.Rec && K.Rec.blob && K.Rec.url === url) return Promise.resolve(K.Rec.blob);
+  return fetch(url).then(function (r) { return r.blob(); });
+}
 function transcribe(url, phrase) {
-  return fetch(url).then(function (r) { return r.blob(); }).then(function (blob) {
+  return audioBlob(url).then(function (blob) {
     var fd = new FormData();
     fd.append('file', blob, 'koe.' + extFor(blob.type));
     fd.append('model', 'whisper-large-v3-turbo');
@@ -2294,7 +2299,7 @@ function earsRun(phrase, url, done) {
   };
   setTimeout(function () { if (ui.earsRunId === id && ui.earsBusy) fail(); }, 9000);
   var local = function () {
-    return fetch(url).then(function (r) { return r.arrayBuffer(); })
+    return audioBlob(url).then(function (b) { return b.arrayBuffer(); })
       .then(decodeMono)
       .then(function (a) {
         var parts = K.phraseParts(phrase);
@@ -2384,7 +2389,7 @@ function earsFb(phrase, parts, m) {
     else if (weak === 'flow') fixes.push('Keep it in one breath — no pause in the middle of the line.');
     else fixes.push('Your loudness still wobbles a little. Same weight on every beat, like counting.');
   }
-  if (!fixes.length) fixes.push('Even, flat, right length — that is the Japanese shape. Do it once more without looking.');
+  if (!fixes.length) fixes.push(m.flat == null ? 'Even and steady — that is the Japanese shape. Do it once more without looking.' : 'Even, flat, right length — that is the Japanese shape. Do it once more without looking.');
   if (m.score < 85) next.push('Record again aiming for ' + Math.min(95, Math.round(m.score + 15)) + '% or better.');
   else next.push('Say it once with your eyes off the screen — that is the real test.');
   if (phrase && phrase.casual) next.push('Now try the local version above — that is how people really say it.');
