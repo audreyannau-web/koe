@@ -1288,14 +1288,80 @@ K.init = function () {
   window.addEventListener('beforeunload', function () { K.Voice.stop(); });
 };
 })();
-/* Koe — Part 5: settings + live Gemini tutor. */
+/* Koe — Part 5: settings + live tutor (Gemini / Groq / OpenRouter). */
 (function () {
 'use strict';
 var K = window.KOE, S = K.state, ui = K.ui;
 var esc = K.esc;
-var KEY_LS = 'koe.key.v1';
-function getKey() { try { return localStorage.getItem(KEY_LS) || ''; } catch (e) { return ''; } }
-function setKey(v) { try { if (v) localStorage.setItem(KEY_LS, v); else localStorage.removeItem(KEY_LS); } catch (e) {} }
+
+var KEYP = 'koe.key.v2.';
+var LEGACY_KEY = 'koe.key.v1';
+
+var PROVIDERS = {
+  gemini: {
+    label: 'Gemini',
+    full: 'Google Gemini',
+    get: 'https://aistudio.google.com/apikey',
+    hint: 'Open <b>aistudio.google.com/apikey</b>, sign in with Google, tap <b>Create API key</b>. Free, no card.',
+    warn: 'Google AI Studio is blocked in Hong Kong. If that page will not open for you, pick OpenRouter instead.',
+    ph: 'AIza…',
+    model: 'gemini-2.5-flash',
+    fallbacks: ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-1.5-flash']
+  },
+  groq: {
+    label: 'Groq',
+    full: 'Groq',
+    get: 'https://console.groq.com/keys',
+    hint: 'Open <b>console.groq.com/keys</b>, sign up with Google, tap <b>Create API key</b>. Free, no card, about 100 requests a day.',
+    warn: 'Groq sometimes blocks Hong Kong and answers with a plain "Forbidden". If that happens, use OpenRouter instead.',
+    ph: 'gsk_…',
+    model: 'llama-3.3-70b-versatile',
+    fallbacks: ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant']
+  },
+  openrouter: {
+    label: 'OpenRouter',
+    full: 'OpenRouter',
+    get: 'https://openrouter.ai/keys',
+    hint: 'Open <b>openrouter.ai/keys</b>, sign up with Google, tap <b>Create key</b>. Free, no card. Models ending in <b>:free</b> cost nothing.',
+    warn: 'Works in Hong Kong. Free models are shared, so replies can be a little slower when it is busy.',
+    ph: 'sk-or-v1-…',
+    model: 'openrouter/free',
+    fallbacks: ['openrouter/free']
+  }
+};
+
+function prov() { var p = S.extra.provider; return PROVIDERS[p] ? p : 'gemini'; }
+function provDef(p) { return PROVIDERS[p || prov()]; }
+
+function getKey(p) {
+  p = p || prov();
+  try {
+    var v = localStorage.getItem(KEYP + p);
+    if (v) return v;
+    if (p === 'gemini') return localStorage.getItem(LEGACY_KEY) || '';
+  } catch (e) {}
+  return '';
+}
+function setKey(v, p) {
+  p = p || prov();
+  try {
+    if (v) localStorage.setItem(KEYP + p, v); else localStorage.removeItem(KEYP + p);
+    if (p === 'gemini' && !v) localStorage.removeItem(LEGACY_KEY);
+  } catch (e) {}
+}
+function modelFor(p) {
+  p = p || prov();
+  var m = (S.extra.models && S.extra.models[p]) || '';
+  return (m || provDef(p).model).trim();
+}
+function setModel(m, p) {
+  p = p || prov();
+  S.extra.models = S.extra.models || {};
+  S.extra.models[p] = m;
+  K.saveExtra();
+}
+function mask(k) { return k ? '••••••••' + k.slice(-4) : ''; }
+function anyKey() { for (var k in PROVIDERS) { if (getKey(k)) return k; } return ''; }
 
 var SYS = [
   'You are Koe, a warm Japanese tutor for a total beginner who is learning for a trip to Japan (she is a native English speaker from Hong Kong).',
@@ -1308,40 +1374,102 @@ var SYS = [
   'If she writes in English, answer in Japanese and gloss it. If she makes a mistake, put the fix in TIP, kindly and briefly.'
 ].join(' ');
 
-var FALLBACK_MODELS = ['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-2.5-flash-lite'];
+function errText(status, body) {
+  var raw = '';
+  if (body && body.error) raw = body.error.message || body.error.code || '';
+  else if (body && body.message) raw = body.message;
+  if (status === 401 || status === 403) return 'That key was rejected (' + status + '). Check you pasted the whole key, then try again.';
+  if (status === 402) return 'This key has no free credit left on that model. Try the free router or another free model.';
+  if (status === 404) return 'That model does not exist on this provider. Tap Test it to pick one that does.';
+  if (status === 429) return 'Free limit reached for the moment. Wait a minute, then try again.';
+  if (status >= 500) return 'The provider had a hiccup (' + status + '). Try again in a moment.';
+  return (typeof raw === 'string' && raw) ? raw : ('Request failed (' + status + ').');
+}
+
+function callGemini(key, model, history, cb) {
+  fetch('https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: SYS }] },
+      contents: history,
+      generationConfig: { temperature: 0.85, maxOutputTokens: 240, topP: 0.95 }
+    })
+  }).then(function (r) {
+    return r.json().then(function (j) { return { ok: r.ok, status: r.status, j: j }; });
+  }).then(function (res) {
+    var j = res.j || {};
+    if (!res.ok || j.error) {
+      var m = errText(res.status, j);
+      cb({ status: res.status, msg: m, model: res.status === 404 || /model/i.test(m) }, null);
+      return;
+    }
+    var cand = (j.candidates || [])[0];
+    var text = cand && cand.content && cand.content.parts ? cand.content.parts.map(function (p) { return p.text || ''; }).join('') : '';
+    if (!text) { cb({ status: res.status, msg: 'Empty reply from the model.' }, null); return; }
+    cb(null, text);
+  }).catch(function (e) {
+    cb({ status: 0, msg: 'Could not reach Google: ' + ((e && e.message) || 'network') }, null);
+  });
+}
+
+function openAIBase(p) { return p === 'groq' ? 'https://api.groq.com/openai/v1' : 'https://openrouter.ai/api/v1'; }
+
+function openAIHeaders(p, key) {
+  var h = { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key };
+  if (p === 'openrouter') {
+    h['HTTP-Referer'] = 'https://audreyannau-web.github.io/koe/';
+    h['X-Title'] = 'Koe';
+  }
+  return h;
+}
+
+function callOpenAI(p, key, model, history, cb) {
+  var msgs = [{ role: 'system', content: SYS }].concat(history.map(function (m) {
+    return {
+      role: m.role === 'model' ? 'assistant' : 'user',
+      content: (m.parts || []).map(function (x) { return x.text || ''; }).join('')
+    };
+  }));
+  fetch(openAIBase(p) + '/chat/completions', {
+    method: 'POST',
+    headers: openAIHeaders(p, key),
+    body: JSON.stringify({ model: model, messages: msgs, temperature: 0.85, max_tokens: 240 })
+  }).then(function (r) {
+    return r.json().then(function (j) { return { ok: r.ok, status: r.status, j: j }; });
+  }).then(function (res) {
+    var j = res.j || {};
+    if (!res.ok || j.error) {
+      var m = errText(res.status, j);
+      cb({ status: res.status, msg: m, model: res.status === 404 || /model/i.test(m) }, null);
+      return;
+    }
+    var ch = (j.choices || [])[0];
+    var text = ch && ch.message ? (ch.message.content || '') : '';
+    if (!text) { cb({ status: res.status, msg: 'Empty reply from the model.' }, null); return; }
+    cb(null, text);
+  }).catch(function (e) {
+    cb({ status: 0, msg: 'Could not reach ' + provDef(p).full + ': ' + ((e && e.message) || 'network') }, null);
+  });
+}
 
 function ask(history, cb) {
-  var key = getKey();
+  var p = prov(), key = getKey(p);
   if (!key) { cb('nokey', null); return; }
-  var model = (S.extra.model || FALLBACK_MODELS[0]).trim();
-  var tryList = [model].concat(FALLBACK_MODELS.filter(function (m) { return m !== model; }));
-  var attempt = function (i) {
-    if (i >= tryList.length) { cb('No model answered. Check the key or the model name in settings.', null); return; }
-    var m = tryList[i];
-    fetch('https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(m) + ':generateContent?key=' + encodeURIComponent(key), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: SYS }] },
-        contents: history,
-        generationConfig: { temperature: 0.85, maxOutputTokens: 240, topP: 0.95 }
-      })
-    }).then(function (r) {
-      return r.json().then(function (j) { return { ok: r.ok, status: r.status, j: j }; });
-    }).then(function (res) {
-      var j = res.j || {};
-      if (j.error) {
-        var msg = j.error.message || 'error';
-        if (/not found|not supported|does not exist|invalid model/i.test(msg)) { attempt(i + 1); return; }
-        cb(msg, null); return;
-      }
-      var cand = (j.candidates || [])[0];
-      var text = cand && cand.content && cand.content.parts ? cand.content.parts.map(function (p) { return p.text || ''; }).join('') : '';
-      if (!text) { cb('Empty reply from the model.', null); return; }
-      cb(null, text);
-    }).catch(function (e) { cb('Could not reach Google: ' + (e && e.message ? e.message : 'network'), null); });
+  var list = [modelFor(p)].concat(provDef(p).fallbacks.filter(function (m) { return m !== modelFor(p); }));
+  var i = 0;
+  var next = function () {
+    if (i >= list.length) { cb('No model answered. Open settings, tap Test it, then try again.', null); return; }
+    var m = list[i++];
+    var done = function (err, txt) {
+      if (err && err.model) { next(); return; }
+      if (err) { cb(err.msg || 'Request failed.', null); return; }
+      cb(null, txt);
+    };
+    if (p === 'gemini') callGemini(key, m, history, done);
+    else callOpenAI(p, key, m, history, done);
   };
-  attempt(0);
+  next();
 }
 
 function parseReply(text) {
@@ -1357,6 +1485,77 @@ function parseReply(text) {
   });
   if (!jp) jp = text.trim();
   return { jp: jp.replace(/^["“]|["”]$/g, ''), en: en, tip: tip };
+}
+
+function listModels(p, key, cb) {
+  var url = '', opts = {};
+  if (p === 'gemini') {
+    url = 'https://generativelanguage.googleapis.com/v1beta/models?pageSize=200';
+    opts = { headers: { 'x-goog-api-key': key } };
+  } else if (p === 'groq') {
+    url = 'https://api.groq.com/openai/v1/models';
+    opts = { headers: { 'Authorization': 'Bearer ' + key } };
+  } else {
+    url = 'https://openrouter.ai/api/v1/models';
+    opts = { headers: openAIHeaders(p, key) };
+  }
+  fetch(url, opts).then(function (r) {
+    return r.json().then(function (j) { return { ok: r.ok, status: r.status, j: j }; });
+  }).then(function (res) {
+    var j = res.j || {};
+    if (!res.ok || j.error) { cb(errText(res.status, j), null); return; }
+    var ids = [];
+    if (p === 'gemini') {
+      (j.models || []).forEach(function (m) {
+        var n = (m.name || '').replace(/^models\//, '');
+        if (!n) return;
+        if (m.supportedGenerationMethods && m.supportedGenerationMethods.indexOf('generateContent') === -1) return;
+        ids.push(n);
+      });
+    } else {
+      (j.data || []).forEach(function (m) { if (m && m.id) ids.push(m.id); });
+    }
+    cb(null, ids);
+  }).catch(function (e) {
+    cb('Could not reach ' + provDef(p).full + ': ' + ((e && e.message) || 'network'), null);
+  });
+}
+
+function pickModel(ids, p) {
+  if (!ids || !ids.length) return '';
+  var cur = modelFor(p);
+  if (ids.indexOf(cur) !== -1) return cur;
+  var prefs = provDef(p).fallbacks, i;
+  for (i = 0; i < prefs.length; i++) { if (ids.indexOf(prefs[i]) !== -1) return prefs[i]; }
+  if (p === 'openrouter') {
+    var free = ids.filter(function (id) { return /:free$/.test(id) && !/vision|audio|image/.test(id); });
+    if (free.length) return free[0];
+    if (ids.indexOf('openrouter/free') !== -1) return 'openrouter/free';
+  }
+  if (p === 'gemini') {
+    var g = ids.filter(function (id) { return /flash/.test(id) && !/image|tts|live|vision|embedding|thinking/.test(id); });
+    if (g.length) return g[0];
+  }
+  var ok = ids.filter(function (id) { return !/whisper|guard|tts|embed|rerank|moderation|safety/i.test(id); });
+  return ok[0] || ids[0];
+}
+
+function testKey(cb) {
+  var p = prov(), key = getKey(p);
+  if (!key) { cb('Paste a key first, then tap Test it.'); return; }
+  listModels(p, key, function (err, ids) {
+    if (err) { cb('Did not work: ' + err); return; }
+    var m = pickModel(ids, p);
+    if (m) setModel(m, p);
+    var model = m || modelFor(p);
+    var hist = [{ role: 'user', parts: [{ text: 'Say hello to me in Japanese.' }] }];
+    var done = function (e2, txt) {
+      if (e2) { cb('The key was read, but the model did not answer: ' + (e2.msg || e2)); return; }
+      cb(null, 'Working — ' + provDef(p).full + ' · ' + model + '. Koe says: ' + parseReply(txt).jp);
+    };
+    if (p === 'gemini') callGemini(key, model, hist, done);
+    else callOpenAI(p, key, model, hist, done);
+  });
 }
 
 function startLive() {
@@ -1381,7 +1580,7 @@ function sendLive(text) {
   ask(L.msgs, function (err, reply) {
     L.busy = false;
     if (err) {
-      if (err === 'nokey') L.err = 'Add your free Google AI Studio key in settings to switch the live tutor on.';
+      if (err === 'nokey') L.err = 'Add a free AI key in settings to switch the live tutor on — Gemini, Groq or OpenRouter.';
       else L.err = err;
       K.render(); return;
     }
@@ -1396,8 +1595,9 @@ function sendLive(text) {
 function viewLive() {
   var L = ui.live;
   if (!L) return K.header();
+  var p = prov(), key = getKey(p);
   var h = K.header();
-  h += '<div class="row between" style="margin:0 0 8px"><button class="btn ghost" data-a="live:end">← Back</button><span class="pill">' + (getKey() ? 'live tutor' : 'needs a key') + '</span></div>';
+  h += '<div class="row between" style="margin:0 0 8px"><button class="btn ghost" data-a="live:end">← Back</button><span class="pill">' + (key ? 'live · ' + esc(provDef(p).label) : 'needs a key') + '</span></div>';
   h += '<div class="eyebrow">live tutor · ' + esc(L.day.scenario) + '</div>';
   h += '<div class="card"><div class="chat">' + L.chat.map(function (m) {
     if (m.who === 'tutor') return '<div class="bub tutor"><span class="tag">Koe</span><span class="jp">' + esc(m.jp) + '</span>' + (m.en ? '<span class="en">' + esc(m.en) + '</span>' : '') + (m.tip ? '<span class="en" style="opacity:.9">💡 ' + esc(m.tip) + '</span>' : '') + '</div>';
@@ -1407,19 +1607,29 @@ function viewLive() {
   h += '<div class="card tight"><div class="row" style="gap:8px"><input id="livein" type="text" placeholder="say it or type it…" style="flex:1;min-width:0;padding:12px 14px;border-radius:12px;border:1px solid var(--line);background:var(--page);font-size:15px;color:var(--ink)" />' +
     '<button class="chip" data-a="live:send">Send</button></div>' +
     '<div class="spread" style="margin-top:10px;justify-content:center"><button class="chip" data-a="live:mic">🎤 speak</button><button class="chip" data-a="live:hear">🔊 hear that again</button></div></div>';
-  h += '<p class="note">Koe writes a short Japanese line, says it out loud, and you answer. Key stays on this device.</p>';
+  h += '<p class="note">Koe writes a short Japanese line, says it out loud, and you answer. Your key stays on this device.</p>';
   return h;
 }
 
 function viewSettings() {
+  var p = prov(), d = provDef(p), key = getKey(p);
   var h = K.header();
   h += '<div class="row between" style="margin:0 0 8px"><button class="btn ghost" data-a="back">← Back</button></div>';
   h += '<div class="eyebrow">settings</div><h1 class="title">The live tutor</h1>';
-  h += '<p class="lede">Koe works without a key — the scripted lessons and calls. With a free Google AI Studio key, the tutor becomes a real conversation partner that answers anything.</p>';
+  h += '<p class="lede">Koe works without a key — the lessons, calls, games and coins are all free. Add a free AI key and the tutor becomes a real conversation partner that answers anything.</p>';
   h += '<div class="card">';
-  h += '<div style="font-size:13px;color:var(--ink-soft);line-height:1.5;margin-bottom:12px">1. Open <b>aistudio.google.com/apikey</b> and sign in with Google.<br>2. Tap <b>Create API key</b> — free, no card.<br>3. Paste it here. It is saved only in this browser, on this device, and only ever sent to Google\'s API.</div>';
-  h += '<div class="stack"><input id="keyin" type="password" autocomplete="off" spellcheck="false" placeholder="paste your API key" value="' + esc(getKey() ? '••••••••••••' + getKey().slice(-4) : '') + '" style="padding:13px 14px;border-radius:12px;border:1px solid var(--line);background:var(--page);font-size:15px;color:var(--ink)" />';
-  h += '<div class="row" style="gap:8px"><input id="modelin" type="text" value="' + esc(S.extra.model || 'gemini-3.5-flash-lite') + '" placeholder="model" style="flex:1;min-width:0;padding:12px 14px;border-radius:12px;border:1px solid var(--line);background:var(--page);font-size:14px;color:var(--ink)" /><button class="chip" data-a="settings:save">Save</button></div>';
+  h += '<div style="font-size:11px;letter-spacing:.14em;text-transform:uppercase;color:var(--ink-soft);margin-bottom:9px">pick a provider</div>';
+  h += '<div class="spread" style="margin-bottom:14px">';
+  Object.keys(PROVIDERS).forEach(function (k) {
+    h += '<button class="chip' + (k === p ? ' on' : '') + '" data-a="settings:prov:' + k + '">' + esc(PROVIDERS[k].label) + (getKey(k) ? ' ✓' : '') + '</button>';
+  });
+  h += '</div>';
+  h += '<div style="font-size:13px;color:var(--ink-soft);line-height:1.5;margin-bottom:9px">' + d.hint + '</div>';
+  h += '<div style="font-size:12px;color:var(--ink-soft);line-height:1.45;margin-bottom:12px">' + d.warn + '</div>';
+  h += '<a class="btn wide" style="display:block;text-align:center;text-decoration:none;margin-bottom:12px" href="' + d.get + '" target="_blank" rel="noopener">Get a free ' + esc(d.label) + ' key ↗</a>';
+  h += '<div class="stack">';
+  h += '<input id="keyin" type="password" autocomplete="off" spellcheck="false" placeholder="' + esc(d.ph) + '  paste your key here" value="' + esc(mask(key)) + '" style="padding:13px 14px;border-radius:12px;border:1px solid var(--line);background:var(--page);font-size:15px;color:var(--ink)" />';
+  h += '<div class="row" style="gap:8px"><input id="modelin" type="text" value="' + esc(modelFor(p)) + '" placeholder="' + esc(d.model) + '" style="flex:1;min-width:0;padding:12px 14px;border-radius:12px;border:1px solid var(--line);background:var(--page);font-size:14px;color:var(--ink)" /><button class="chip" data-a="settings:save">Save</button></div>';
   h += '<div class="row" style="gap:8px"><button class="btn wide" data-a="settings:clear">Remove key</button><button class="btn primary wide" data-a="settings:test">Test it</button></div>';
   h += '</div>';
   if (ui.keyMsg) h += '<div class="banner" style="margin-top:12px"><span>🔑</span><span>' + esc(ui.keyMsg) + '</span></div>';
@@ -1427,8 +1637,15 @@ function viewSettings() {
   h += '<div class="card tight"><div class="row between"><span style="font-size:14px">Voice scoring</span><b style="font-size:14px">' + (S.extra.micMode === 'record' ? 'record & compare' : K.Mic.supported ? 'on' : 'unavailable') + '</b></div>' +
     (S.extra.micMode === 'record' ? '<button class="btn wide" style="margin-top:10px" data-a="mic:retry">Try voice scoring again</button>' : '') +
     '<div style="font-size:12px;color:var(--ink-soft);margin-top:10px;line-height:1.45">iPhone Safari has a known bug where speech scoring goes deaf after the first try. When that happens Koe switches to record-and-compare: it records you, plays your voice next to its own, and you mark it. That always works.</div></div>';
-  h += '<p class="note">No key? Everything else still works: lessons, calls, games, coins, streaks.</p>';
+  h += '<p class="note">Keys live only in this browser, on this device, and are sent only to the provider you picked. Everything else still works with no key.</p>';
   return h;
+}
+
+function readKeyInput() {
+  var ki = document.getElementById('keyin');
+  var v = ki ? ki.value.trim() : '';
+  if (!v || v.indexOf('••') === 0) return '';
+  return v;
 }
 
 document.addEventListener('click', function (ev) {
@@ -1436,20 +1653,29 @@ document.addEventListener('click', function (ev) {
   if (!el) return;
   var a = el.getAttribute('data-a'), parts = a.split(':'), arg = parts.slice(1).join(':');
   if (parts[0] === 'settings') {
+    if (parts[1] === 'prov') {
+      var typed = readKeyInput();
+      if (typed) setKey(typed, prov());
+      var mi0 = document.getElementById('modelin');
+      if (mi0 && mi0.value.trim()) setModel(mi0.value.trim(), prov());
+      if (PROVIDERS[parts[2]]) { S.extra.provider = parts[2]; K.saveExtra(); }
+      ui.keyMsg = '';
+      K.render(); return;
+    }
     if (arg === 'save') {
-      var ki = document.getElementById('keyin'), mi = document.getElementById('modelin');
-      var v = ki ? ki.value.trim() : '';
-      if (v && v.indexOf('••') !== 0) setKey(v);
-      if (mi && mi.value.trim()) { S.extra.model = mi.value.trim(); K.saveExtra(); }
-      ui.keyMsg = getKey() ? 'Saved. The live tutor is on.' : 'Key removed.';
+      var typedKey = readKeyInput();
+      if (typedKey) setKey(typedKey);
+      var mi = document.getElementById('modelin');
+      if (mi && mi.value.trim()) setModel(mi.value.trim());
+      ui.keyMsg = getKey() ? ('Saved. The live tutor uses ' + provDef().full + ' · ' + modelFor() + '.') : 'No key saved yet.';
       K.render(); return;
     }
     if (arg === 'clear') { setKey(''); ui.keyMsg = 'Key removed from this device.'; K.render(); return; }
     if (arg === 'test') {
       ui.keyMsg = 'Testing…';
       K.render();
-      ask([{ role: 'user', parts: [{ text: 'Say hello to me in Japanese.' }] }], function (err, txt) {
-        ui.keyMsg = err ? ('Did not work: ' + err) : ('Working. Koe says: ' + parseReply(txt).jp);
+      testKey(function (err, ok) {
+        ui.keyMsg = err || ok;
         K.render();
       });
       return;
@@ -1489,6 +1715,7 @@ K.startLive = startLive;
 K.viewLive = viewLive;
 K.viewSettings = viewSettings;
 K.getKey = getKey;
+K.provider = prov;
 K.init = function () {
   document.documentElement.setAttribute('data-theme', S.extra.theme || 'cream');
   K.Voice.init();
