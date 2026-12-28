@@ -235,7 +235,7 @@ function buildCoach(p, aligned, info) {
   else if (score < 85) next.push('Say the missed beat alone, then the whole line, then the whole line at speed.');
   else next.push('Speed it up about 10% and keep it even — that is the pace people actually use.');
   if (score < 85) next.push('Record once more aiming for ' + Math.min(95, Math.round(score + 15)) + '% or better.');
-  else if (p && p.casual) next.push('Now try the local version below — that is how people really say it.');
+  else if (p && p.casual) next.push('Now try the local version above — that is how people really say it.');
   else next.push('Say it once with your eyes off the screen — that is the real test.');
   return { fixes: fixes.slice(0, 2), next: next.slice(0, 2) };
 }
@@ -2387,7 +2387,7 @@ function earsFb(phrase, parts, m) {
   if (!fixes.length) fixes.push('Even, flat, right length — that is the Japanese shape. Do it once more without looking.');
   if (m.score < 85) next.push('Record again aiming for ' + Math.min(95, Math.round(m.score + 15)) + '% or better.');
   else next.push('Say it once with your eyes off the screen — that is the real test.');
-  if (phrase && phrase.casual) next.push('Now try the local version below — that is how people really say it.');
+  if (phrase && phrase.casual) next.push('Now try the local version above — that is how people really say it.');
   fb.fixes = fixes.slice(0, 2);
   fb.next = next.slice(0, 2);
   return fb;
@@ -2402,10 +2402,10 @@ function earsCard(fb, phrase) {
   if (m.ok) {
     var pace = (Math.round(m.voiced * 10) / 10) + 's / ' + (Math.round(m.exp * 10) / 10) + 's';
     h += '<div class="spread" style="margin-top:12px;gap:6px;flex-wrap:wrap">' +
-      '<span class="pill" style="font-size:12px">pace ' + pace + '</span>' +
-      '<span class="pill" style="font-size:12px">even ' + (m.even >= 0.6 ? '✓' : '✗') + '</span>' +
-      '<span class="pill" style="font-size:12px">pitch ' + (m.flat == null ? '—' : m.flat >= 0.55 ? 'flat ✓' : 'moving ✗') + '</span>' +
-      '<span class="pill" style="font-size:12px">flow ' + (m.gaps > 1 ? '✗' : '✓') + '</span></div>';
+      '<span class="pill" style="font-size:12px">length ' + pace + '</span>' +
+      '<span class="pill" style="font-size:12px">even ' + (m.even >= 0.7 ? '✓' : m.even >= 0.5 ? '~' : '✗') + '</span>' +
+      '<span class="pill" style="font-size:12px">pitch ' + (m.flat == null ? '—' : m.flat >= 0.7 ? 'flat ✓' : m.flat >= 0.45 ? 'flat ~' : 'moving ✗') + '</span>' +
+      '<span class="pill" style="font-size:12px">flow ' + (m.gaps > 1 ? '✗' : m.gaps === 1 ? '~' : '✓') + '</span></div>';
   }
   if (fb.fixes && fb.fixes.length) h += '<ul class="tips">' + fb.fixes.map(function (t) { return '<li>' + esc(t) + '</li>'; }).join('') + '</ul>';
   if (fb.next && fb.next.length) h += nextBlock(fb.next);
