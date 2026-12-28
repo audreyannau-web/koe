@@ -454,7 +454,7 @@ function header() {
 }
 function micBanner() {
   if (S.extra.micMode === 'record') {
-    return '<div class="banner"><span>🎙️</span><span><b>Record and compare is on.</b> iPhone Safari can\'t score speech reliably (a known Apple bug), so Koe records you, plays it back next to its own voice, and you mark it. <button class="btn ghost" style="padding:0;font-size:13px;text-decoration:underline" data-a="mic:retry">Try voice scoring again</button></span></div>';
+    return '<div class="banner"><span>👂</span><span><b>Koe scores your recording herself.</b> iPhone Safari can\'t hear speech reliably (a known Apple bug), so Koe records you and then listens back: length, evenness, pitch, flow. You never mark your own voice. <button class="btn ghost" style="padding:0;font-size:13px;text-decoration:underline" data-a="mic:retry">Try voice scoring again</button></span></div>';
   }
   if (!K.Mic.supported) {
     return '<div class="banner"><span>🎙️</span><span><b>This browser can\'t score speech.</b> Say each line out loud with the audio, then mark it yourself. Everything else works.</span></div>';
@@ -599,10 +599,13 @@ function markCard(p, note) {
 }
 function selfCard(p) {
   var hasRec = ui.recState === 'done' && ui.recUrl;
-  if (!hasRec && !ui.micError) return '';
-  return markCard(p, hasRec
-    ? 'Your voice is recorded. Hear it next to Koe, then tap each beat as you listen — that is your score.'
-    : 'The mic did not come through, so mark it yourself. Hear Koe once, then tap each beat.');
+  if (ui.earsBusy) return window.KOE.earsBusyCard ? window.KOE.earsBusyCard() : '';
+  if (hasRec) {
+    if (ui.earsFail) return markCard(p, ui.earsFail + ' Mark this one yourself, just this once.');
+    return '';
+  }
+  if (!ui.micError) return '';
+  return markCard(p, 'The mic did not come through, so mark it yourself. Hear Koe once, then tap each beat.');
 }
 function selfSave() {
   var p = activePhrase();
@@ -632,6 +635,7 @@ function selfSave() {
 
 function scoreCard(fb, phrase) {
   if (!fb) return '';
+  if (fb.ears && window.KOE.earsCard) return window.KOE.earsCard(fb, phrase);
   var parts = phraseParts(phrase || {});
   if (fb.self) {
     var cls0 = fb.score == null ? 'mid' : fb.score >= 85 ? 'good' : fb.score >= 65 ? 'mid' : 'low';
@@ -654,6 +658,7 @@ function scoreCard(fb, phrase) {
   }
   var cls = fb.verdict === 'clean' ? 'good' : fb.verdict === 'close' ? 'mid' : 'low';
   var h = '<div class="card tight" style="margin-top:14px">';
+  if (fb.ai) h += '<div class="row between"><span class="pill gold">ai estimate</span><span class="heard">Koe heard you · word match, not a pitch check</span></div>';
   h += '<div class="score ' + cls + '"><div class="num">' + fb.score + '<span style="font-size:16px">%</span></div><div><div class="verdict">' + esc(fb.verdict) + (fb.total ? ' · ' + fb.okCount + '/' + fb.total + ' beats' : '') + '</div><div class="heard">' + (fb.heard ? 'I heard: ' + esc(fb.heard) : 'nothing clear came back') + '</div></div></div>';
   if (fb.morae && fb.morae.length) {
     var heardArr = (fb.parts || []).map(function (a) { return a.heard; });
@@ -661,6 +666,7 @@ function scoreCard(fb, phrase) {
   }
   if (fb.tips && fb.tips.length) h += '<ul class="tips">' + fb.tips.slice(0, 3).map(function (t) { return '<li>' + esc(t) + '</li>'; }).join('') + '</ul>';
   if (fb.coach && fb.coach.next && fb.coach.next.length) h += nextBlock(fb.coach.next);
+  if (window.KOE.playRow) h += window.KOE.playRow(phrase);
   return h + '</div>';
 }
 function nextBlock(steps) {
@@ -733,7 +739,7 @@ function startListening() {
         ui.listening = false;
         if (!res.ok) {
           K.Mic.fails = (K.Mic.fails || 0) + 1; ui.micError = res.error;
-          if (K.Mic.fails >= 2 && S.extra.micMode === 'auto') { S.extra.micMode = 'record'; K.saveExtra(); ui.micError = ''; toast('Switched to record-and-compare'); }
+          if (K.Mic.fails >= 2 && S.extra.micMode === 'auto') { S.extra.micMode = 'record'; K.saveExtra(); ui.micError = ''; toast('Koe scores your recording now'); }
           render(); return;
         }
         K.Mic.fails = 0;
@@ -753,17 +759,24 @@ function startListening() {
   handleListen(phrase);
 }
 function recordToggle() {
-  if (ui.recState === 'recording') {
-    K.Rec.stop().then(function (url) { ui.recState = url ? 'done' : ''; ui.recUrl = url || ''; render(); });
-    return;
-  }
-  ui.recState = 'recording'; ui.recUrl = ''; ui.mark = {}; render();
+  var landed = function (url) {
+    ui.recState = url ? 'done' : ''; ui.recUrl = url || '';
+    render();
+    if (!url) return;
+    var p = activePhrase();
+    if (!p || !window.KOE.earsRun) return;
+    window.KOE.earsRun(p, url, function (fb) { window.KOE.earsApply(fb); });
+  };
+  if (ui.recState === 'recording') { K.Rec.stop().then(landed); return; }
+  ui.recState = 'recording'; ui.recUrl = ''; ui.mark = {}; ui.earsFail = ''; ui.earsBusy = false; render();
+  var rp = activePhrase();
+  var rms = Math.min(9000, 2500 + 400 * (rp ? phraseParts(rp).length : 5));
   K.Rec.start().then(function (ok) {
     if (!ok) { ui.recState = ''; ui.micError = 'denied'; render(); return; }
     setTimeout(function () {
       if (ui.recState !== 'recording') return;
-      K.Rec.stop().then(function (url) { ui.recState = url ? 'done' : ''; ui.recUrl = url || ''; render(); });
-    }, 4500);
+      K.Rec.stop().then(landed);
+    }, rms);
   });
 }
 function handleListen(phrase) {
@@ -779,7 +792,7 @@ function handleListen(phrase) {
         if (K.Mic.fails >= 2 && S.extra.micMode === 'auto') {
           S.extra.micMode = 'record'; K.saveExtra();
           ui.micError = '';
-          toast('Switched to record-and-compare');
+          toast('Koe scores your recording now');
         }
         render(); return;
       }
@@ -1090,11 +1103,17 @@ function callMic() {
   var turn = C.day.turns[Math.min(C.ti, C.day.turns.length - 1)];
   var phrase = K.PHRASES[turn.id].p;
   if (S.extra.micMode === 'record') {
-    if (ui.recState === 'recording') { K.Rec.stop().then(function (u) { ui.recState = u ? 'done' : ''; ui.recUrl = u || ''; K.render(); }); return; }
-    ui.recState = 'recording'; K.render();
+    var landed = function (u) {
+      ui.recState = u ? 'done' : ''; ui.recUrl = u || ''; K.render();
+      if (!u || !window.KOE.earsRun) return;
+      window.KOE.earsRun(phrase, u, function (fb) { window.KOE.earsApply(fb); });
+    };
+    if (ui.recState === 'recording') { K.Rec.stop().then(landed); return; }
+    ui.recState = 'recording'; ui.earsFail = ''; ui.earsBusy = false; K.render();
+    var rms = Math.min(9000, 2500 + 400 * K.phraseParts(phrase).length);
     K.Rec.start().then(function (ok) {
       if (!ok) { ui.recState = ''; K.render(); return; }
-      setTimeout(function () { if (ui.recState === 'recording') K.Rec.stop().then(function (u) { ui.recState = u ? 'done' : ''; ui.recUrl = u || ''; K.render(); }); }, 4500);
+      setTimeout(function () { if (ui.recState === 'recording') K.Rec.stop().then(landed); }, rms);
     });
     return;
   }
@@ -1104,7 +1123,7 @@ function callMic() {
       C.listening = false;
       if (!res.ok) {
         K.Mic.fails = (K.Mic.fails || 0) + 1;
-        if (K.Mic.fails >= 2 && S.extra.micMode === 'auto') { S.extra.micMode = 'record'; K.saveExtra(); K.toast('Switched to record-and-compare'); }
+        if (K.Mic.fails >= 2 && S.extra.micMode === 'auto') { S.extra.micMode = 'record'; K.saveExtra(); K.toast('Koe scores your recording now'); }
         else K.toast('Did not catch that — try once more');
         K.render(); return;
       }
@@ -1160,8 +1179,8 @@ function viewCall() {
   h += K.localLine(phrase);
   if (C.coach && C.coach.score != null) {
     h += '<div class="coach small"><div class="row between"><span class="coach-k" style="padding-top:2px">last line</span><b style="font-size:16px;color:var(--ink)">' + C.coach.score + '%</b></div>' +
-      (C.coach.coach && C.coach.coach.fixes && C.coach.coach.fixes[0] ? '<div class="coach-row"><span>' + esc(C.coach.coach.fixes[0]) + '</span></div>' : '') +
-      (C.coach.coach && C.coach.coach.next && C.coach.coach.next[0] ? '<div class="coach-row"><span class="coach-k" style="padding-top:2px">next</span><span>' + esc(C.coach.coach.next[0]) + '</span></div>' : '') + '</div>';
+      ((C.coach.fixes && C.coach.fixes[0]) || (C.coach.coach && C.coach.coach.fixes && C.coach.coach.fixes[0]) ? '<div class="coach-row"><span>' + esc((C.coach.fixes && C.coach.fixes[0]) || C.coach.coach.fixes[0]) + '</span></div>' : '') +
+      ((C.coach.next && C.coach.next[0]) || (C.coach.coach && C.coach.coach.next && C.coach.coach.next[0]) ? '<div class="coach-row"><span class="coach-k" style="padding-top:2px">next</span><span>' + esc((C.coach.next && C.coach.next[0]) || C.coach.coach.next[0]) + '</span></div>' : '') + '</div>';
   }
   h += K.selfCard(phrase);
   h += '<div class="ctrl"><button class="callmic' + (C.listening ? ' listening' : '') + '" data-a="callmic" aria-label="Talk"><svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M12 3.6a3 3 0 0 1 3 3v5a3 3 0 0 1-6 0v-5a3 3 0 0 1 3-3Z" fill="currentColor" stroke="none"/><path d="M6.6 11.4a5.4 5.4 0 0 0 10.8 0M12 17v3.6"/></svg></button>' +
@@ -1415,9 +1434,9 @@ function viewProgress() {
   }).join('') + '</div>';
   h += '<div class="eyebrow">device</div><div class="card tight">';
   h += '<div class="row between"><span style="font-size:14px">Live tutor key</span><button class="chip" data-a="settings">' + (window.KOE.getKey && window.KOE.getKey() ? 'set ✓' : 'add') + '</button></div>';
-  h += '<div class="row between" style="margin-top:10px"><span style="font-size:14px">Voice scoring</span><b style="font-size:14px">' + (S.extra.micMode === 'record' ? 'record & compare' : K.Mic.supported ? 'on' : 'unavailable') + '</b></div>';
+  h += '<div class="row between" style="margin-top:10px"><span style="font-size:14px">Voice scoring</span><b style="font-size:14px">' + (S.extra.micMode === 'record' ? 'Koe scores it' : K.Mic.supported ? 'on' : 'unavailable') + '</b></div>';
   if (S.extra.micMode === 'record') h += '<button class="btn wide" style="margin-top:10px" data-a="mic:retry">Try voice scoring again</button>';
-  h += '<div style="font-size:12px;color:var(--ink-soft);margin-top:10px;line-height:1.45">Progress stays on this device. iPhone Safari has a known bug with speech scoring, so Koe falls back to recording you and letting you mark it — that always works.</div>';
+  h += '<div style="font-size:12px;color:var(--ink-soft);margin-top:10px;line-height:1.45">Progress stays on this device. iPhone Safari has a known bug with speech scoring, so Koe records you and scores the recording herself — nothing is uploaded and you never mark your own voice.</div>';
   h += '</div>';
   h += '<div class="spread" style="margin-top:6px"><button class="btn wide" data-a="shop">Shop · 🪙 ' + (S.extra.coins || 0) + '</button></div>';
   return h;
@@ -1985,9 +2004,10 @@ function viewSettings() {
   h += '</div>';
   if (ui.keyMsg) h += '<div class="banner" style="margin-top:12px"><span>🔑</span><span>' + esc(ui.keyMsg) + '</span></div>';
   h += '</div>';
-  h += '<div class="card tight"><div class="row between"><span style="font-size:14px">Voice scoring</span><b style="font-size:14px">' + (S.extra.micMode === 'record' ? 'record & compare' : K.Mic.supported ? 'on' : 'unavailable') + '</b></div>' +
+  h += '<div class="card tight"><div class="row between"><span style="font-size:14px">Voice scoring</span><b style="font-size:14px">' + (S.extra.micMode === 'record' ? 'Koe scores it' : K.Mic.supported ? 'on' : 'unavailable') + '</b></div>' +
     (S.extra.micMode === 'record' ? '<button class="btn wide" style="margin-top:10px" data-a="mic:retry">Try voice scoring again</button>' : '') +
-    '<div style="font-size:12px;color:var(--ink-soft);margin-top:10px;line-height:1.45">iPhone Safari has a known bug where speech scoring goes deaf after the first try. When that happens Koe switches to record-and-compare: it records you, plays your voice next to its own, and you mark it. That always works.</div></div>';
+    '<div style="font-size:12px;color:var(--ink-soft);margin-top:10px;line-height:1.45">iPhone Safari has a known bug where speech scoring goes deaf after the first try. When that happens Koe records you and scores the recording herself.</div></div>';
+  h += window.KOE.earsSettings ? window.KOE.earsSettings() : '';
   h += '<p class="note">Keys live only in this browser, on this device, and are sent only to the provider you picked. Everything else still works with no key.</p>';
   return h;
 }
@@ -2075,4 +2095,334 @@ K.init = function () {
   window.addEventListener('beforeunload', function () { K.Voice.stop(); });
 };
 K.init();
+})();
+
+/* Koe — Part 6: Koe's ears. Koe listens to the recording and scores it herself. */
+(function () {
+'use strict';
+var K = window.KOE, S = K.state, ui = K.ui;
+var esc = K.esc;
+
+function pctOf(a, p) {
+  if (!a || !a.length) return 0;
+  var b = a.slice().sort(function (x, y) { return x - y; });
+  var i = Math.min(b.length - 1, Math.max(0, Math.round((b.length - 1) * p)));
+  return b[i];
+}
+function median(a) { return pctOf(a, 0.5); }
+
+function envelope(data, sr) {
+  var hopS = Math.max(1, Math.round(sr * 0.01));
+  var winS = Math.max(hopS * 2, Math.round(sr * 0.03));
+  var rms = [], s, i;
+  for (s = 0; s + winS <= data.length; s += hopS) {
+    var sum = 0;
+    for (i = 0; i < winS; i++) { var v = data[s + i]; sum += v * v; }
+    rms.push(Math.sqrt(sum / winS));
+  }
+  var sm = rms.slice();
+  for (i = 1; i < rms.length - 1; i++) sm[i] = (rms[i - 1] + rms[i] * 2 + rms[i + 1]) / 4;
+  return { rms: sm, hopS: hopS, winS: winS, dt: hopS / sr, sr: sr };
+}
+
+function pitchAt(data, start, n, sr) {
+  if (n < 200 || start + n > data.length) return 0;
+  var norm = 0, i;
+  for (i = 0; i < n; i++) norm += data[start + i] * data[start + i];
+  if (norm <= 1e-7) return 0;
+  var minLag = Math.max(2, Math.floor(sr / 420)), maxLag = Math.ceil(sr / 70);
+  if (maxLag >= n - 2) maxLag = n - 3;
+  var vals = [], lag, best = 0, bestLag = 0;
+  for (lag = minLag; lag <= maxLag; lag++) {
+    var s = 0;
+    for (i = 0; i < n - lag; i++) s += data[start + i] * data[start + i + lag];
+    s = s / norm;
+    vals.push(s);
+    if (s > best) { best = s; bestLag = lag; }
+  }
+  if (!bestLag || best < 0.3) return 0;
+  for (i = 0; i < vals.length; i++) {
+    if (vals[i] >= best * 0.88 && vals[i] > 0.3) { bestLag = minLag + i; break; }
+  }
+  return sr / bestLag;
+}
+
+function pitchRange(env, data, peak) {
+  var r = env.rms, out = [], i, n = Math.round(env.sr * 0.035);
+  for (i = 3; i < r.length - 3; i += 2) {
+    if (r[i] < peak * 0.22) continue;
+    var start = i * env.hopS - Math.round(n / 2);
+    if (start < 0) start = 0;
+    var f = pitchAt(data, start, n, env.sr);
+    if (f > 70 && f < 460) out.push(f);
+  }
+  if (out.length < 6) return null;
+  var med = median(out);
+  var keep = out.filter(function (f) { return f > med * 0.72 && f < med * 1.45; });
+  if (keep.length < 5) return null;
+  var lo = pctOf(keep, 0.1), hi = pctOf(keep, 0.9);
+  if (!lo || !hi || hi <= lo) return 0;
+  var st = 12 * Math.log(hi / lo) / Math.LN2;
+  if (st < 0.4 || st > 16) return null;
+  return st;
+}
+
+function voicedRuns(env) {
+  var r = env.rms, dt = env.dt, i, peak = 0;
+  for (i = 0; i < r.length; i++) if (r[i] > peak) peak = r[i];
+  if (peak < 0.005) return { peak: peak, runs: [], quiet: true, noise: 0 };
+  var noise = median(r);
+  var thr = Math.max(peak * 0.08, noise * 1.7);
+  var runs = [], start = -1;
+  for (i = 0; i < r.length; i++) {
+    if (r[i] >= thr) { if (start < 0) start = i; }
+    else if (start >= 0) { runs.push([start, i - 1]); start = -1; }
+  }
+  if (start >= 0) runs.push([start, r.length - 1]);
+  var merged = [];
+  for (i = 0; i < runs.length; i++) {
+    if (merged.length && (runs[i][0] - merged[merged.length - 1][1]) * dt < 0.05) merged[merged.length - 1][1] = runs[i][1];
+    else merged.push(runs[i]);
+  }
+  return { peak: peak, thr: thr, noise: noise, runs: merged, quiet: false };
+}
+
+function analyse(data, sr, beats) {
+  var env = envelope(data, sr);
+  var v = voicedRuns(env);
+  var out = { ok: false, beats: beats || 0, quiet: !!v.quiet, peak: v.peak, voiced: 0, gaps: 0, sounds: 0, exp: Math.max(0.4, (beats || 5) * 0.13) };
+  if (!v.runs.length) return out;
+  var i, dt = env.dt;
+  var voiced = 0, gaps = 0;
+  for (i = 0; i < v.runs.length; i++) {
+    voiced += (v.runs[i][1] - v.runs[i][0] + 1) * dt;
+    if (i) { var g = (v.runs[i][0] - v.runs[i - 1][1]) * dt; if (g > 0.13) gaps++; }
+  }
+  out.ok = true;
+  out.voiced = voiced;
+  out.gaps = gaps;
+  out.dur = (v.runs[v.runs.length - 1][1] - v.runs[0][0]) * dt;
+  out.sounds = v.runs.length;
+  var vals = [], mean = 0;
+  for (i = v.runs[0][0]; i <= v.runs[v.runs.length - 1][1]; i++) { vals.push(env.rms[i]); mean += env.rms[i]; }
+  mean = mean / Math.max(1, vals.length);
+  var sd = 0;
+  for (i = 0; i < vals.length; i++) sd += Math.pow(vals[i] - mean, 2);
+  sd = Math.sqrt(sd / Math.max(1, vals.length));
+  out.cv = mean ? sd / mean : 0;
+  out.even = Math.max(0, Math.min(1, 1 - (out.cv - 0.45) / 0.5));
+  out.pitch = pitchRange(env, data, v.peak);
+  out.flat = out.pitch == null ? null : Math.max(0, Math.min(1, 1 - (out.pitch - 4) / 6.5));
+  var ratio = voiced / out.exp;
+  out.ratio = ratio;
+  out.air = ratio < 0.5 ? Math.max(0, ratio / 0.5) : ratio > 3 ? Math.max(0.4, 3 / ratio) : 1;
+  out.flow = Math.max(0, Math.min(1, 1 - gaps * 0.35));
+  /* the score is the shape of the sound: even loudness, flat pitch, no holes.
+     airtime only gates it, so a fast natural take is never punished for being quick */
+  var w = out.flat == null ? [0.62, 0, 0.38] : [0.44, 0.34, 0.22];
+  out.score = Math.round(100 * (w[0] * out.even + w[1] * (out.flat || 0) + w[2] * out.flow));
+  if (ratio < 0.5) out.score = Math.min(out.score, Math.round(100 * (0.35 + 0.65 * ratio / 0.5)));
+  if (voiced < 0.15) { out.quiet = true; out.score = 0; }
+  return out;
+}
+
+function decodeMono(arrayBuffer) {
+  var AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return Promise.reject(new Error('no audio'));
+  var ctx = new AC();
+  return new Promise(function (res, rej) {
+    var done = function (buf) {
+      var ch = buf.numberOfChannels, n = buf.length, out = new Float32Array(n), c, i;
+      for (c = 0; c < ch; c++) {
+        var d = buf.getChannelData(c);
+        for (i = 0; i < n; i++) out[i] += d[i] / ch;
+      }
+      try { ctx.close(); } catch (e) {}
+      res({ data: out, sr: buf.sampleRate });
+    };
+    var bad = function (e) { try { ctx.close(); } catch (_) {} rej(e || new Error('decode')); };
+    try {
+      var p = ctx.decodeAudioData(arrayBuffer, done, bad);
+      if (p && p.then) p.then(done).catch(bad);
+    } catch (e) { bad(e); }
+  });
+}
+
+/* ---------- Groq, only if a key is already on the device and the network allows it ---------- */
+var GROQ_STT = 'https://api.groq.com/openai/v1/audio/transcriptions';
+function groqKey() { try { return (K.getKey && K.getKey('groq')) || ''; } catch (e) { return ''; } }
+function extFor(t) {
+  t = String(t || '');
+  if (/mp4|m4a|aac/.test(t)) return 'm4a';
+  if (/webm/.test(t)) return 'webm';
+  if (/wav/.test(t)) return 'wav';
+  if (/mpeg|mp3/.test(t)) return 'mp3';
+  if (/ogg/.test(t)) return 'ogg';
+  return 'm4a';
+}
+function transcribe(url, phrase) {
+  return fetch(url).then(function (r) { return r.blob(); }).then(function (blob) {
+    var fd = new FormData();
+    fd.append('file', blob, 'koe.' + extFor(blob.type));
+    fd.append('model', 'whisper-large-v3-turbo');
+    fd.append('language', 'ja');
+    fd.append('response_format', 'json');
+    fd.append('temperature', '0');
+    if (phrase && phrase.kana) fd.append('prompt', phrase.kana + '。');
+    return fetch(GROQ_STT, { method: 'POST', headers: { 'Authorization': 'Bearer ' + groqKey() }, body: fd });
+  }).then(function (r) {
+    return r.text().then(function (t) { return { ok: r.ok, status: r.status, t: t }; });
+  }).then(function (res) {
+    var j = {};
+    try { j = JSON.parse(res.t); } catch (e) {}
+    if (!res.ok) { var e = new Error('stt ' + res.status); e.status = res.status; throw e; }
+    var txt = (j.text || '').trim();
+    if (!txt) { var e2 = new Error('empty'); e2.status = 0; throw e2; }
+    return txt;
+  });
+}
+
+/* ---------- the run ---------- */
+var runSeq = 0;
+function earsRun(phrase, url, done) {
+  var id = ++runSeq;
+  ui.earsRunId = id; ui.earsBusy = true; ui.earsFail = ''; K.render();
+  var finish = function (fb) {
+    if (ui.earsRunId !== id) return;
+    ui.earsBusy = false;
+    done(fb);
+  };
+  setTimeout(function () { if (ui.earsRunId === id && ui.earsBusy) fail(); }, 9000);
+  var local = function () {
+    return fetch(url).then(function (r) { return r.arrayBuffer(); })
+      .then(decodeMono)
+      .then(function (a) {
+        var parts = K.phraseParts(phrase);
+        return earsFb(phrase, parts, analyse(a.data, a.sr, parts.length));
+      });
+  };
+  var fail = function () {
+    if (ui.earsRunId !== id) return;
+    ui.earsBusy = false;
+    ui.earsFail = 'Koe could not read that recording.';
+    K.render();
+  };
+  if (!groqKey()) { local().then(finish).catch(fail); return; }
+  transcribe(url, phrase).then(function (text) {
+    var sc = K.scorePhrase(phrase, text);
+    if (sc.kanji && sc.score < 45) return local();
+    sc.ai = true;
+    return sc;
+  }).then(finish).catch(function () { local().then(finish).catch(fail); });
+}
+
+function earsApply(fb) {
+  if (!fb) { K.render(); return; }
+  if (fb.score != null) K.noteAcc(fb.score);
+  if (ui.call) { if (K.callScored) K.callScored(ui.call, activePhrase(), fb); return; }
+  if (ui.drill) { ui.drill.fb = fb; if (fb.score != null) ui.drill.earned += K.coins(fb.score >= 65 ? 2 : 1); K.render(); return; }
+  var L = ui.L;
+  if (!L) { K.render(); return; }
+  L.fb = fb;
+  if (fb.score != null) L.earned += K.coins(fb.score >= 85 ? 3 : 2);
+  if (L.stage === 'talk') { if (K.talkScored) K.talkScored(fb); return; }
+  K.render();
+}
+function activePhrase() {
+  if (ui.call) {
+    var C = ui.call;
+    var ct = C.day.turns[Math.min(C.ti, C.day.turns.length - 1)];
+    return K.PHRASES[ct.id] ? K.PHRASES[ct.id].p : null;
+  }
+  if (ui.drill) { var D = ui.drill; if (D.i < D.list.length) return K.PHRASES[D.list[D.i]] ? K.PHRASES[D.list[D.i]].p : null; }
+  var L = ui.L;
+  if (!L) return null;
+  if (L.stage === 'talk') {
+    var t = L.day.turns[Math.min(L.ti, L.day.turns.length - 1)];
+    return K.PHRASES[t.id] ? K.PHRASES[t.id].p : null;
+  }
+  return L.day.phrases[L.pi] || L.day.phrases[0];
+}
+
+/* ---------- cards ---------- */
+function playRow(phrase) {
+  if (!ui.recUrl && !phrase) return '';
+  var h = '<div class="spread" style="margin-top:12px;flex-wrap:wrap">';
+  if (ui.recUrl) h += '<button class="chip" data-a="play:rec">▶ your recording</button>';
+  if (phrase && phrase.kana) h += '<button class="chip" data-a="say:' + esc(phrase.kana) + '">🔊 Koe</button>';
+  return h + '</div>';
+}
+function earsBusyCard() {
+  return '<div class="card tight" style="margin-top:14px"><div class="row between"><span class="pill">koe is listening…</span><span class="heard">scoring your recording</span></div>' +
+    '<p class="note" style="text-align:left;margin-top:8px">Hearing the length, the evenness, the pitch and the flow. One second.</p></div>';
+}
+function earsFb(phrase, parts, m) {
+  var fb = { ears: true, m: m, morae: parts, total: parts.length, heard: '' };
+  if (!m.ok) {
+    fb.score = 0; fb.verdict = 'missed'; fb.okCount = 0; fb.status = []; fb.parts = [];
+    fb.quiet = !!m.quiet;
+    fb.fixes = [m.quiet ? 'Nothing came through. Tap record, wait for the ring, then speak straight away.' : 'Koe could not find your voice in that recording. Record again and start speaking right after the tap.'];
+    fb.next = ['Record once more and say the whole line in one breath.'];
+    return fb;
+  }
+  fb.score = m.score;
+  fb.verdict = m.score >= 85 ? 'clean' : m.score >= 65 ? 'close' : m.score >= 40 ? 'shaky' : 'missed';
+  fb.okCount = Math.round(m.score / 100 * parts.length);
+  var fixes = [], next = [];
+  var expTxt = (Math.round(m.exp * 10) / 10) + 's';
+  var gotTxt = (Math.round(m.voiced * 10) / 10) + 's';
+  if (m.ratio < 0.5) fixes.push('Koe only caught ' + gotTxt + ' of sound for ' + parts.length + ' beats. Let the last beat finish before you stop.');
+  else if (m.ratio > 3) fixes.push('You stretched it to ' + gotTxt + ' — the line lives at about ' + expTxt + '. Say it a touch brisker, same beat each.');
+  if (m.even < 0.6) fixes.push('Your loudness swung: you punched some beats and swallowed others. Same weight on every beat, like counting.');
+  if (m.flat != null && m.flat < 0.55) fixes.push('Your pitch moved about ' + Math.round(m.pitch) + ' semitones. That is English stress. Keep it on one level, like reading a list.');
+  if (m.gaps > 1) fixes.push('You paused inside the line ' + m.gaps + ' times. Keep it continuous, one breath.');
+  if (!fixes.length) fixes.push('Even, flat, right length — that is the Japanese shape. Do it once more without looking.');
+  if (m.score < 85) next.push('Record again aiming for ' + Math.min(95, Math.round(m.score + 15)) + '% or better.');
+  else next.push('Say it once with your eyes off the screen — that is the real test.');
+  if (phrase && phrase.casual) next.push('Now try the local version below — that is how people really say it.');
+  fb.fixes = fixes.slice(0, 2);
+  fb.next = next.slice(0, 2);
+  return fb;
+}
+function earsCard(fb, phrase) {
+  if (!fb || !fb.ears) return '';
+  var m = fb.m || {};
+  var cls = fb.score >= 85 ? 'good' : fb.score >= 65 ? 'mid' : 'low';
+  var h = '<div class="card tight" style="margin-top:14px">';
+  h += '<div class="row between"><span class="pill gold">koe listened</span><span class="heard">on this phone · nothing uploaded</span></div>';
+  h += '<div class="score ' + cls + '"><div class="num">' + fb.score + '<span style="font-size:16px">%</span></div><div><div class="verdict">' + esc(fb.verdict) + ' · shape of the sound</div><div class="heard">Koe scored your recording itself</div></div></div>';
+  if (m.ok) {
+    var pace = (Math.round(m.voiced * 10) / 10) + 's / ' + (Math.round(m.exp * 10) / 10) + 's';
+    h += '<div class="spread" style="margin-top:12px;gap:6px;flex-wrap:wrap">' +
+      '<span class="pill" style="font-size:12px">pace ' + pace + '</span>' +
+      '<span class="pill" style="font-size:12px">even ' + (m.even >= 0.6 ? '✓' : '✗') + '</span>' +
+      '<span class="pill" style="font-size:12px">pitch ' + (m.flat == null ? '—' : m.flat >= 0.55 ? 'flat ✓' : 'moving ✗') + '</span>' +
+      '<span class="pill" style="font-size:12px">flow ' + (m.gaps > 1 ? '✗' : '✓') + '</span></div>';
+  }
+  if (fb.fixes && fb.fixes.length) h += '<ul class="tips">' + fb.fixes.map(function (t) { return '<li>' + esc(t) + '</li>'; }).join('') + '</ul>';
+  if (fb.next && fb.next.length) h += nextBlock(fb.next);
+  h += '<p class="note" style="text-align:left;margin-top:10px">This one scores the shape of your sound — length, evenness, pitch, flow. Word-by-word needs speech recognition; when Safari lets it work, tap “try voice scoring” and you get that instead.</p>';
+  h += playRow(phrase);
+  return h + '</div>';
+}
+function nextBlock(steps) {
+  return '<div class="next"><div class="coach-h">to the next level</div><ol>' + steps.map(function (t) { return '<li>' + esc(t) + '</li>'; }).join('') + '</ol></div>';
+}
+function earsSettings() {
+  var g = groqKey();
+  return '<div class="card tight"><div class="row between"><span style="font-size:14px">Koe\'s ears</span><b style="font-size:14px">' + (g ? 'this phone + Groq' : 'this phone') + '</b></div>' +
+    '<div style="font-size:12px;color:var(--ink-soft);margin-top:10px;line-height:1.45">Koe listens to your recording and scores it herself: length, evenness, pitch, flow. ' +
+    (g ? 'A Groq key is saved, so when Groq is reachable she also turns your voice into text and marks it word by word.' : 'Your voice never leaves the phone. Word-by-word marks need a speech service that works in Hong Kong — iPhone Safari\'s own one is the only one that does right now.') +
+    '</div></div>';
+}
+
+K.earsRun = earsRun;
+K.earsApply = earsApply;
+K.earsCard = earsCard;
+K.earsBusyCard = earsBusyCard;
+K.earsSettings = earsSettings;
+K.playRow = playRow;
+K.earsKey = groqKey;
+K.earsFb = earsFb;
+K.earsAnalyse = analyse;
 })();
