@@ -107,6 +107,7 @@ function normKana(s) {
   s = String(s || '').toLowerCase();
   s = s.replace(/[\s\u3000]/g, '');
   s = s.replace(/[、。！？!?.,…・「」『』（）()~〜ー\-–—:;'"’“”]/g, '');
+  s = s.replace(/[\u30a1-\u30f6]/g, function (c) { return String.fromCharCode(c.charCodeAt(0) - 0x60); });
   s = s.replace(/[ぁぃぅぇぉゃゅょゎ]/g, function (c) { return SMALL[c] || c; });
   s = s.replace(/っ/g, '');
   s = s.replace(/は/g, 'わ').replace(/を/g, 'お').replace(/へ/g, 'え');
@@ -162,33 +163,111 @@ var GOOD = ['Clean. Copy that rhythm again tomorrow and it is yours.', 'That wou
 var MID = ['Close enough to be understood. Once more with the audio, then alone.', 'Nearly there. Keep every beat the same length, no English stress.', 'You are getting it. The vowels matter more than the consonants.'];
 var LOW = ['Not matched this time. Listen once, then copy it like a song.', 'Try again a little slower. Japanese is even, syllable by syllable.'];
 
+/* ---------------- accent coaching engine ---------------- */
+function phraseParts(p) {
+  var mor = (p && p.morae) || [];
+  var ks = splitMorae((p && p.kana) || '');
+  if (mor.length && mor.length === ks.length) {
+    return mor.map(function (m, i) { return { k: m.k || ks[i], r: m.r || ks[i] }; });
+  }
+  return ks.map(function (k) { return { k: k, r: k }; });
+}
+function alignParts(tMor, hMor) {
+  var n = tMor.length, m = hMor.length, i, j;
+  var dp = [];
+  for (i = 0; i <= n; i++) dp[i] = [i];
+  for (j = 0; j <= m; j++) dp[0][j] = j;
+  for (i = 1; i <= n; i++) for (j = 1; j <= m; j++) {
+    var cost = tMor[i - 1] === hMor[j - 1] ? 0 : 1;
+    dp[i][j] = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost);
+  }
+  var out = [];
+  for (i = 0; i < n; i++) out.push({ st: 'bad', heard: '' });
+  i = n; j = m;
+  while (i > 0 && j > 0) {
+    var c = tMor[i - 1] === hMor[j - 1] ? 0 : 1;
+    if (dp[i][j] === dp[i - 1][j - 1] + c) { out[i - 1] = { st: c === 0 ? 'ok' : 'bad', heard: hMor[j - 1] }; i--; j--; }
+    else if (dp[i][j] === dp[i - 1][j] + 1) { out[i - 1] = { st: 'bad', heard: '' }; i--; }
+    else { j--; }
+  }
+  return out;
+}
+function accentGuide(p) {
+  var parts = phraseParts(p);
+  var kana = (p && p.kana) || '', jp = (p && p.jp) || '';
+  var g = { beats: parts.length, rhythm: '', pitch: '', small: [], drill: '' };
+  g.rhythm = parts.length + ' beats, every one the same length: ' + parts.map(function (x) { return x.r; }).join(' · ') + '. No beat gets punched harder than the next.';
+  g.pitch = /か$/.test(kana) ? 'A question, so the last beat lifts — the ka goes up and the rest stays flat.' : 'Not a question, so it stays flat and settles down on the last beat. Do not lift the end.';
+  if (/です|ます/.test(kana)) g.small.push('desu / masu: the u is nearly silent. Say "des", "mas" — not "desoo".');
+  if (kana.indexOf('っ') >= 0) g.small.push('The っ is a held beat: stop the sound for a moment, then release the next one.');
+  if (kana.indexOf('ん') >= 0) g.small.push('ん is a full beat on its own — one hum, never skipped.');
+  if (/ou|uu|oo|ee/.test(jp)) g.small.push('There is a long vowel in here: hold it for two beats, do not clip it short.');
+  if (/r/.test(jp)) g.small.push('The Japanese r is one light tap of the tongue, between r and l — like the tt in "butter".');
+  if (!g.small.length) g.small.push('Keep the vowels short and pure — no English diphthongs sliding around.');
+  g.drill = 'Hear it twice at slow speed, copy it like a song, then say it once with the audio and once without.';
+  return g;
+}
+function buildCoach(p, aligned, info) {
+  var parts = phraseParts(p);
+  var kana = (p && p.kana) || '', jp = (p && p.jp) || '';
+  var heard = info.heard || '';
+  var missed = [];
+  aligned.forEach(function (a, i) { if (a.st !== 'ok' && parts[i]) missed.push(parts[i]); });
+  var fixes = [], next = [];
+  var score = info.score || 0;
+  if (!heard) {
+    fixes.push('Speak a little louder and start right after the tap — the mic is already listening.');
+  } else {
+    if (missed.length && missed.length <= 3) {
+      fixes.push('Say ' + missed.map(function (m) { return '「' + m.k + '」(' + m.r + ')'; }).join(' and ') + ' alone three times, then slot it back into the line.');
+    } else if (missed.length) {
+      var half = Math.ceil(parts.length / 2);
+      fixes.push('Too many beats slipped. Take it in two halves: ' + parts.slice(0, half).map(function (m) { return m.r; }).join('-') + ' … ' + parts.slice(half).map(function (m) { return m.r; }).join('-') + '.');
+    }
+    if (info.tv && info.hv && info.hv < info.tv - 1) fixes.push('You clipped ' + (info.tv - info.hv) + ' beat' + ((info.tv - info.hv) > 1 ? 's' : '') + '. Count ' + info.tv + ' on your fingers, one per beat, all equal.');
+    if (info.tv && info.hv && info.hv > info.tv + 1) fixes.push('You stretched it — ' + info.hv + ' beats where the line has ' + info.tv + '. One vowel, one beat.');
+    if (/です|ます/.test(kana) && score < 90) fixes.push('Let the u die: "des", "mas". Say it that way five times, then back in the line.');
+    if (kana.indexOf('っ') >= 0 && score < 90) fixes.push('Hold the っ — a hair of silence, then release clean. Do not swallow it.');
+    if (/r/.test(jp) && /l/.test(heard)) fixes.push('Your r came out as an English l. One tap of the tongue: "butter", not "letter".');
+    if (!fixes.length) fixes.push('Nothing to fix. Say it once more at full speed, then once with the audio off.');
+  }
+  if (score < 65) next.push('Hear it at slow speed twice and copy it like a song — same beat every time.');
+  else if (score < 85) next.push('Say the missed beat alone, then the whole line, then the whole line at speed.');
+  else next.push('Speed it up about 10% and keep it even — that is the pace people actually use.');
+  if (score < 85) next.push('Record once more aiming for ' + Math.min(95, Math.round(score + 15)) + '% or better.');
+  else if (p && p.casual) next.push('Now try the local version below — that is how people really say it.');
+  else next.push('Say it once with your eyes off the screen — that is the real test.');
+  return { fixes: fixes.slice(0, 2), next: next.slice(0, 2) };
+}
 function scorePhrase(phrase, heard) {
+  var parts = phraseParts(phrase);
   var targetKana = phrase.kana || '';
-  var tMor = splitMorae(targetKana).map(normKana);
+  var tMor = parts.map(function (x) { return normKana(x.k); });
   var hMor = splitMorae(heard).map(normKana);
   var tn = normKana(targetKana), hn = normKana(heard);
   var tChars = tn.split(''), hChars = hn.split('');
-  if (!hn) return { score: 0, verdict: 'missed', tips: ['Nothing came through. Try again, a bit closer to the mic.'], heard: '', morae: [], status: [] };
-  var dist = levenshtein(tChars, hChars);
-  var raw = 1 - dist / Math.max(tChars.length, hChars.length, 1);
-  var score = Math.round(Math.max(0, raw) * 100);
-  var status = alignMorae(tMor, hMor);
-  var okAll = status.length > 0 && status.every(function (s) { return s === 'ok'; });
-  if (okAll) score = Math.max(score, 88);
-  var tips = [];
   var tv = vowelsOf(targetKana), hv = vowelsOf(heard);
-  if (hv && tv && hv < tv - 1) tips.push('You clipped a beat: this line has ' + tv + ' vowel beats, you gave it ' + hv + '.');
-  if (tv && hv > tv + 1) tips.push('A little long. Hold each vowel once, not twice.');
-  var missed = [];
-  tMor.forEach(function (m, i) { if (status[i] === 'bad') missed.push((phrase.morae || [])[i] ? (phrase.morae[i].r || phrase.morae[i].k) : m); });
-  if (missed.length && missed.length <= 4) tips.push('Work on: ' + missed.join(', ') + '. Say those alone first, then the whole line.');
-  if (/r/.test(phrase.jp) && /l/.test(heard)) tips.push('The Japanese r is a light tap, halfway between r and l.');
-  if (/des(u)?$/.test(phrase.jp.replace(/[^a-z]/g, '')) && /です/.test(heard)) tips.push('The u in "desu" is almost silent, so it lands like "des".');
+  if (!hn) {
+    var zero = { score: 0, verdict: 'missed', heard: '', morae: parts, status: parts.map(function () { return 'bad'; }), parts: parts.map(function () { return { st: 'bad', heard: '' }; }), okCount: 0, total: parts.length, tv: tv, hv: 0 };
+    zero.coach = buildCoach(phrase, zero.parts, zero);
+    zero.tips = ['Nothing came through. Tap the mic, then speak straight away.'].concat(zero.coach.fixes);
+    return zero;
+  }
+  var aligned = alignParts(tMor, hMor);
+  var okCount = 0;
+  aligned.forEach(function (a) { if (a.st === 'ok') okCount++; });
+  var moraPct = parts.length ? okCount / parts.length * 100 : 0;
+  var dist = levenshtein(tChars, hChars);
+  var charPct = Math.max(0, 1 - dist / Math.max(tChars.length, hChars.length, 1)) * 100;
+  var score = Math.round(0.45 * charPct + 0.55 * moraPct);
+  if (parts.length && okCount === parts.length) score = Math.max(score, 88);
+  score = Math.max(0, Math.min(100, score));
   var verdict = score >= 85 ? 'clean' : score >= 65 ? 'close' : score >= 40 ? 'shaky' : 'missed';
+  var info = { score: score, heard: heard, tv: tv, hv: hv };
+  var coach = buildCoach(phrase, aligned, info);
   var pool = verdict === 'clean' ? GOOD : verdict === 'close' ? MID : LOW;
-  tips.unshift(pool[phrase.jp.length % pool.length]);
-  var kanji = /[\u4e00-\u9fff]/.test(heard);
-  return { score: score, verdict: verdict, tips: tips, heard: heard, morae: (phrase.morae || []), status: status, kanji: kanji };
+  var tips = [pool[phrase.jp.length % pool.length]].concat(coach.fixes);
+  return { score: score, verdict: verdict, tips: tips, heard: heard, morae: parts, status: aligned.map(function (a) { return a.st; }), parts: aligned, okCount: okCount, total: parts.length, tv: tv, hv: hv, coach: coach, kanji: /[\u4e00-\u9fff]/.test(heard) };
 }
 
 /* ---------------- voice ---------------- */
@@ -336,7 +415,7 @@ var Rec = {
 };
 
 window.KOE = { DAYS: DAYS, PHRASES: PHRASES, state: state, Voice: Voice, Mic: Mic, Rec: Rec,
-  scorePhrase: scorePhrase, today: today, dayNum: dayNum, shift: shift, longDate: longDate, shortDate: shortDate,
+  scorePhrase: scorePhrase, phraseParts: phraseParts, accentGuide: accentGuide, buildCoach: buildCoach, today: today, dayNum: dayNum, shift: shift, longDate: longDate, shortDate: shortDate,
   dayData: dayData, nextDay: nextDay, isDone: isDone, metPhrases: metPhrases, allPhrases: allPhrases,
   srsOf: srsOf, srsUpdate: srsUpdate, piles: piles, dueList: dueList, markDay: markDay, coins: coins, noteAcc: noteAcc,
   saveExtra: saveExtra, saveProg: saveProg, saveSrs: saveSrs, TOTAL: TOTAL, DEADLINE: DEADLINE, daysToDeadline: daysToDeadline,
@@ -346,6 +425,7 @@ window.KOE = { DAYS: DAYS, PHRASES: PHRASES, state: state, Voice: Voice, Mic: Mi
 (function () {
 'use strict';
 var K = window.KOE, S = K.state, DAYS = K.DAYS;
+var PHRASES = K.PHRASES, phraseParts = K.phraseParts, accentGuide = K.accentGuide, buildCoach = K.buildCoach;
 var ui = { view: 'today', L: null, call: null, game: null, listening: false, micError: '', recState: '', recUrl: '', banner: null, toast: null, tick: 0 };
 var root = document.getElementById('root');
 
@@ -432,7 +512,7 @@ function startLesson(n, skipToTalk) {
   var d = K.dayData(n);
   ui.view = 'lesson';
   ui.L = { n: n, day: d, stage: skipToTalk ? 'talk' : 'intro', pi: 0, fb: null, chat: [], ti: 0, earned: 0, turnOk: 0 };
-  ui.micError = ''; ui.listening = false; ui.recState = ''; ui.recUrl = '';
+  ui.micError = ''; ui.listening = false; ui.recState = ''; ui.recUrl = ''; ui.mark = {};
   if (skipToTalk) seedTalk();
   render();
 }
@@ -449,29 +529,142 @@ function dots(total, i) {
   for (var j = 0; j < total; j++) h += '<span class="dot' + (j < i ? ' done' : j === i ? ' now' : '') + '"></span>';
   return h + '</div>';
 }
+function moraeRow(parts, status, tap, marks, heardArr) {
+  var h = '<div class="morae">';
+  parts.forEach(function (m, i) {
+    var st = status ? status[i] : null;
+    var mk = marks ? marks[i] : undefined;
+    var cls = 'mora';
+    if (tap) {
+      cls += ' tap' + (mk === true ? ' ok' : mk === false ? ' bad' : ' none');
+    } else {
+      cls += st === 'ok' ? ' ok' : st === 'bad' ? ' bad' : '';
+    }
+    var said = (heardArr && heardArr[i] && heardArr[i] !== parts[i].k) ? '<span class="h">' + esc(heardArr[i]) + '</span>' : '';
+    var inner = '<span class="k">' + esc(m.k) + '</span><span class="r">' + esc(m.r || '·') + '</span>' + said;
+    h += tap ? '<button class="' + cls + '" data-a="part:' + i + '">' + inner + '</button>' : '<span class="' + cls + '">' + inner + '</span>';
+  });
+  return h + '</div>';
+}
+function guideCard(p) {
+  if (!p) return '';
+  var g = accentGuide(p);
+  var h = '<div class="coach"><div class="coach-h">how a local says it</div>';
+  h += '<div class="coach-row"><span class="coach-k">rhythm</span><span>' + esc(g.rhythm) + '</span></div>';
+  h += '<div class="coach-row"><span class="coach-k">pitch</span><span>' + esc(g.pitch) + '</span></div>';
+  g.small.forEach(function (x) { h += '<div class="coach-row"><span class="coach-k">sound</span><span>' + esc(x) + '</span></div>'; });
+  h += '<div class="coach-row"><span class="coach-k">drill</span><span>' + esc(g.drill) + '</span></div>';
+  return h + '</div>';
+}
+function localLine(p) {
+  var c = p && p.casual;
+  if (!c) return '';
+  var h = '<div class="local"><div class="lh">local mode · what people actually say</div>';
+  h += '<div class="row between" style="margin-top:5px"><div><div class="ljp">' + esc(c.jp) + '</div><div class="len">' + esc(c.en) + '</div></div><button class="chip" data-a="say:' + esc(c.kana) + '">🔊</button></div>';
+  if (c.when) h += '<div class="lwhen">' + esc(c.when) + '</div>';
+  return h + '</div>';
+}
+function activePhrase() {
+  if (ui.call) {
+    var C = ui.call;
+    var ct = C.day.turns[Math.min(C.ti, C.day.turns.length - 1)];
+    return PHRASES[ct.id] ? PHRASES[ct.id].p : null;
+  }
+  if (ui.drill) { var D = ui.drill; if (D.i < D.list.length) return PHRASES[D.list[D.i]] ? PHRASES[D.list[D.i]].p : null; }
+  var L = ui.L;
+  if (!L) return null;
+  if (L.stage === 'talk') {
+    var t = L.day.turns[Math.min(L.ti, L.day.turns.length - 1)];
+    return PHRASES[t.id] ? PHRASES[t.id].p : null;
+  }
+  return curPhrase(L);
+}
+function markCard(p, note) {
+  var parts = phraseParts(p);
+  var marks = ui.mark || {};
+  var ok = 0, marked = 0;
+  parts.forEach(function (m, i) { if (marks[i] !== undefined) { marked++; if (marks[i]) ok++; } });
+  var pct = marked ? Math.round(ok / parts.length * 100) : null;
+  var h = '<div class="card tight" style="margin-top:14px">';
+  h += '<div class="row between"><span class="pill">mark it yourself</span>' + (pct != null ? '<span class="heard"><b style="font-size:16px;color:var(--ink)">' + pct + '%</b> · ' + ok + '/' + parts.length + ' beats right</span>' : '<span class="heard">tap a beat</span>') + '</div>';
+  if (note) h += '<p class="note" style="text-align:left;margin-top:8px">' + esc(note) + '</p>';
+  h += moraeRow(parts, null, true, marks, null);
+  h += '<div class="spread" style="margin-top:12px;flex-wrap:wrap">' +
+    '<button class="chip" data-a="say:' + esc(p.kana) + '">🔊 Koe</button>' +
+    (ui.recUrl ? '<button class="chip" data-a="play:rec">▶ you</button>' : '') +
+    '<button class="chip" data-a="self:clean">all clean</button>' +
+    '<button class="chip on" data-a="self:save">save ' + (pct == null ? 'mark' : pct + '%') + '</button></div>';
+  h += '<p class="note" style="text-align:left;margin-top:8px">Tap once = right, twice = wrong, three times = undecided. Grey means you have not judged that beat yet.</p>';
+  return h + '</div>';
+}
+function selfCard(p) {
+  var hasRec = ui.recState === 'done' && ui.recUrl;
+  if (!hasRec && !ui.micError) return '';
+  return markCard(p, hasRec
+    ? 'Your voice is recorded. Hear it next to Koe, then tap each beat as you listen — that is your score.'
+    : 'The mic did not come through, so mark it yourself. Hear Koe once, then tap each beat.');
+}
+function selfSave() {
+  var p = activePhrase();
+  if (!p) return;
+  var parts = phraseParts(p);
+  var marks = ui.mark || {};
+  var ok = 0;
+  var status = parts.map(function (m, i) { var v = marks[i]; if (v) ok++; return v === true ? 'ok' : 'bad'; });
+  var total = parts.length || 1;
+  var score = Math.round(ok / total * 100);
+  var verdict = score >= 85 ? 'clean' : score >= 65 ? 'close' : score >= 40 ? 'shaky' : 'missed';
+  var fb = { self: true, score: score, verdict: verdict, status: status, morae: parts, okCount: ok, total: parts.length, heard: '' };
+  fb.parts = status.map(function (x) { return { st: x, heard: '' }; });
+  fb.coach = buildCoach(p, fb.parts, { score: score, heard: 'marked', tv: 0, hv: 0 });
+  fb.tips = [verdict === 'clean' ? 'Marked clean — that is the shape to keep.' : 'Marked shaky. It comes back sooner, and the fix below is the one to work on.'].concat(fb.coach.fixes);
+  K.noteAcc(score);
+  ui.mark = {};
+  if (ui.call) { if (K.callScored) K.callScored(ui.call, p, fb); else render(); return; }
+  if (ui.drill) { ui.drill.fb = fb; ui.drill.earned += K.coins(verdict === 'clean' ? 2 : 1); render(); return; }
+  var L = ui.L;
+  if (!L) { render(); return; }
+  L.fb = fb;
+  L.earned += K.coins(verdict === 'clean' ? 3 : 2);
+  if (L.stage === 'talk') { talkScored(fb); return; }
+  render();
+}
+
 function scoreCard(fb, phrase) {
   if (!fb) return '';
+  var parts = phraseParts(phrase || {});
   if (fb.self) {
-    return '<div class="card tight" style="margin-top:14px"><div class="row between"><span class="pill gold">self-marked</span><span class="heard">' + esc(fb.self === 'clean' ? 'counted as clean' : 'coming back soon') + '</span></div>' +
-      '<p class="note" style="text-align:left;margin-top:8px">No score from the mic, so this one is on trust. Listen again, say it out loud, and mark it.</p></div>';
+    var cls0 = fb.score == null ? 'mid' : fb.score >= 85 ? 'good' : fb.score >= 65 ? 'mid' : 'low';
+    var h0 = '<div class="card tight" style="margin-top:14px">';
+    h0 += '<div class="row between"><span class="pill gold">self-marked</span><span class="heard">' + (fb.score != null ? 'you marked ' + fb.okCount + ' of ' + fb.total + ' beats right' : 'not counted') + '</span></div>';
+    if (fb.score != null) {
+      h0 += '<div class="score ' + cls0 + '"><div class="num">' + fb.score + '<span style="font-size:16px">%</span></div><div><div class="verdict">' + esc(fb.verdict || '') + '</div><div class="heard">' + esc(fb.verdict === 'clean' ? 'counted as clean' : 'counted as shaky — it comes back sooner') + '</div></div></div>';
+      h0 += moraeRow(fb.morae || parts, fb.status, false, null, null);
+    }
+    if (fb.tips && fb.tips.length) h0 += '<ul class="tips">' + fb.tips.slice(0, 2).map(function (t) { return '<li>' + esc(t) + '</li>'; }).join('') + '</ul>';
+    if (fb.coach && fb.coach.next && fb.coach.next.length) h0 += nextBlock(fb.coach.next);
+    return h0 + '</div>';
+  }
+  if (fb.unscored) {
+    var hu = '<div class="card tight" style="margin-top:14px">';
+    hu += '<div class="row between"><span class="pill warn">no clean score</span><span class="heard">I heard: ' + esc(fb.heard) + '</span></div>';
+    hu += '<p class="note" style="text-align:left;margin-top:8px">Safari handed back kanji, so the syllable score would be guesswork. Judge it beat by beat instead:</p>';
+    hu += '</div>';
+    return hu + markCard(phrase, null);
   }
   var cls = fb.verdict === 'clean' ? 'good' : fb.verdict === 'close' ? 'mid' : 'low';
   var h = '<div class="card tight" style="margin-top:14px">';
-  if (fb.unscored) {
-    h += '<div class="row between"><span class="pill warn">couldn\'t score</span><span class="heard">I heard: ' + esc(fb.heard) + '</span></div>';
-    h += '<p class="note" style="text-align:left;margin-top:8px">Safari came back with kanji, so there is no clean syllable score. Judge it yourself:</p>';
-    h += '<div class="spread" style="margin-top:10px"><button class="chip" data-a="self:clean">Said it clean</button><button class="chip" data-a="self:no">Not yet</button></div>';
-    return h + '</div>';
-  }
-  h += '<div class="score ' + cls + '"><div class="num">' + fb.score + '<span style="font-size:16px">%</span></div><div><div class="verdict">' + esc(fb.verdict) + '</div><div class="heard">' + (fb.heard ? 'I heard: ' + esc(fb.heard) : 'nothing clear came back') + '</div></div></div>';
+  h += '<div class="score ' + cls + '"><div class="num">' + fb.score + '<span style="font-size:16px">%</span></div><div><div class="verdict">' + esc(fb.verdict) + (fb.total ? ' · ' + fb.okCount + '/' + fb.total + ' beats' : '') + '</div><div class="heard">' + (fb.heard ? 'I heard: ' + esc(fb.heard) : 'nothing clear came back') + '</div></div></div>';
   if (fb.morae && fb.morae.length) {
-    h += '<div class="morae">' + fb.morae.map(function (m, i) {
-      var st = fb.status[i];
-      return '<span class="mora ' + (st === 'ok' ? 'ok' : 'bad') + '"><span class="k">' + esc(m.k) + '</span><span class="r">' + esc(m.r || '·') + '</span></span>';
-    }).join('') + '</div>';
+    var heardArr = (fb.parts || []).map(function (a) { return a.heard; });
+    h += moraeRow(fb.morae, fb.status, false, null, heardArr);
   }
   if (fb.tips && fb.tips.length) h += '<ul class="tips">' + fb.tips.slice(0, 3).map(function (t) { return '<li>' + esc(t) + '</li>'; }).join('') + '</ul>';
+  if (fb.coach && fb.coach.next && fb.coach.next.length) h += nextBlock(fb.coach.next);
   return h + '</div>';
+}
+function nextBlock(steps) {
+  return '<div class="next"><div class="coach-h">to the next level</div><ol>' + steps.map(function (t) { return '<li>' + esc(t) + '</li>'; }).join('') + '</ol></div>';
 }
 function micButton(label) {
   var cls = 'mic' + (ui.listening ? ' listening' : ui.recState === 'recording' ? ' rec' : '');
@@ -504,15 +697,11 @@ function viewLesson() {
     h += '<div class="spread" style="justify-content:center;margin:16px 0 0">' +
       '<button class="chip" data-a="say:' + esc(p.kana) + '">🔊 Hear it</button>' +
       '<button class="chip" data-a="slow:' + esc(p.kana) + '">🐢 Slower</button></div>';
+    h += localLine(p);
+    h += guideCard(p);
     h += micButton(S.extra.micMode === 'record' ? 'tap to record' : 'tap and say it');
-    if (ui.recState === 'done' && ui.recUrl) {
-      h += '<div class="card tight"><div class="spread"><button class="chip" data-a="play:rec">▶ your voice</button><button class="chip" data-a="play:model:' + esc(p.kana) + '">▶ Koe</button></div>' +
-        '<div class="spread" style="margin-top:10px"><button class="chip" data-a="self:clean">Said it clean</button><button class="chip" data-a="self:no">Not yet</button></div></div>';
-    }
-    if (ui.micError) {
-      h += '<div class="banner" style="margin-top:14px"><span>🎙️</span><span>' + esc(micMessage(ui.micError)) + '</span></div>';
-      h += '<div class="spread" style="justify-content:center;margin-top:4px"><button class="chip" data-a="self:clean">Said it clean</button><button class="chip" data-a="self:no">Not yet</button></div>';
-    }
+    if (ui.micError) h += '<div class="banner" style="margin-top:14px"><span>🎙️</span><span>' + esc(micMessage(ui.micError)) + '</span></div>';
+    h += selfCard(p);
     h += scoreCard(L.fb, p);
     h += '<div class="spread" style="margin-top:18px;justify-content:space-between">' +
       '<button class="btn quiet" data-a="skip">Skip</button>' +
@@ -568,7 +757,7 @@ function recordToggle() {
     K.Rec.stop().then(function (url) { ui.recState = url ? 'done' : ''; ui.recUrl = url || ''; render(); });
     return;
   }
-  ui.recState = 'recording'; ui.recUrl = ''; render();
+  ui.recState = 'recording'; ui.recUrl = ''; ui.mark = {}; render();
   K.Rec.start().then(function (ok) {
     if (!ok) { ui.recState = ''; ui.micError = 'denied'; render(); return; }
     setTimeout(function () {
@@ -653,8 +842,17 @@ document.addEventListener('click', function (ev) {
       else startListening();
       break;
     case 'self':
-      if (arg === 'clean') selfMark(true); else selfMark(false);
+      if (arg === 'save') selfSave();
+      else if (arg === 'clean') selfMark(true);
+      else selfMark(false);
       break;
+    case 'part':
+      var pi = Number(arg);
+      ui.mark = ui.mark || {};
+      if (ui.mark[pi] === undefined) ui.mark[pi] = true;
+      else if (ui.mark[pi] === true) ui.mark[pi] = false;
+      else delete ui.mark[pi];
+      render(); break;
     case 'next': nextPhrase(); break;
     case 'skip': skipPhrase(); break;
     case 'skip-talk': seedTalk(); render(); break;
@@ -683,23 +881,34 @@ function sayCurrent() {
 }
 function nextPhrase() {
   var L = ui.L;
-  L.fb = null; ui.micError = ''; ui.recState = ''; ui.recUrl = '';
+  L.fb = null; ui.micError = ''; ui.recState = ''; ui.recUrl = ''; ui.mark = {};
   if (L.pi >= L.day.phrases.length - 1) { finishPhrases(); return; }
   L.pi += 1; render(); sayCurrent();
 }
 function skipPhrase() {
   var L = ui.L;
-  L.fb = null; ui.micError = ''; ui.recState = ''; ui.recUrl = '';
+  L.fb = null; ui.micError = ''; ui.recState = ''; ui.recUrl = ''; ui.mark = {};
   if (L.pi >= L.day.phrases.length - 1) { finishPhrases(); return; }
   L.pi += 1; render(); sayCurrent();
 }
 function selfMark(clean) {
-  var L = ui.L; if (!L) return;
-  var p = L.stage === 'talk' ? K.PHRASES[L.day.turns[Math.min(L.ti, L.day.turns.length - 1)].id].p : curPhrase(L);
+  var L = ui.L;
+  var p = activePhrase();
+  if (!p) return;
   K.srsUpdate(p.id, clean ? 'good' : 'again', K.dayNum(K.today()));
-  L.fb = { self: clean ? 'clean' : 'no' };
-  if (clean) L.earned += K.coins(1);
-  if (L.stage === 'talk') talkScored(L.fb);
+  if (clean) {
+    var parts = phraseParts(p);
+    L = L || {};
+    L.fb = { self: true, score: 100, verdict: 'clean', status: parts.map(function () { return 'ok'; }), morae: parts, okCount: parts.length, total: parts.length, tips: ['Marked clean. Say it once more at speed to lock it in.'] };
+    K.noteAcc(100);
+    if (ui.call) { if (K.callScored) { K.callScored(ui.call, p, L.fb); return; } }
+    if (L.earned != null) L.earned += K.coins(1);
+  } else {
+    if (!L) { render(); return; }
+    L.fb = { self: true, score: null, verdict: 'missed', morae: phraseParts(p), status: null, tips: ['Not counted. The fix: hear Koe once more, say it back, then tap each beat as you listen.'] };
+  }
+  ui.mark = {};
+  if (L && L.stage === 'talk') { talkScored(L.fb); return; }
   render();
 }
 function finishPhrases() {
@@ -736,6 +945,14 @@ window.KOE.micBanner = micBanner;
 window.KOE.header = header;
 window.KOE.micButton = micButton;
 window.KOE.scoreCard = scoreCard;
+window.KOE.scorePhrase = K.scorePhrase;
+window.KOE.phraseParts = K.phraseParts;
+window.KOE.accentGuide = K.accentGuide;
+window.KOE.guideCard = guideCard;
+window.KOE.localLine = localLine;
+window.KOE.selfCard = selfCard;
+window.KOE.selfSave = selfSave;
+window.KOE.markCard = markCard;
 window.KOE.dots = dots;
 window.KOE.handleListen = handleListen;
 window.KOE.ui = ui;
@@ -772,15 +989,11 @@ function viewTalk(L) {
   h += '<div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--line)">';
   h += '<div class="row between"><div><div class="serif" style="font-size:19px">' + esc(phrase.jp) + '</div><div class="sub" style="font-size:13px;color:var(--ink-soft)">' + esc(phrase.en) + '</div></div><button class="chip" data-a="say:' + esc(phrase.kana) + '">🔊</button></div>';
   h += '</div></div>';
+  h += K.localLine(phrase);
+  h += K.guideCard(phrase);
   h += K.micButton(S.extra.micMode === 'record' ? 'tap to record' : 'tap and say it');
-  if (ui.recState === 'done' && ui.recUrl) {
-    h += '<div class="card tight"><div class="spread"><button class="chip" data-a="play:rec">▶ your voice</button><button class="chip" data-a="play:model:' + esc(phrase.kana) + '">▶ Koe</button></div>' +
-      '<div class="spread" style="margin-top:10px"><button class="chip" data-a="self:clean">Said it clean</button><button class="chip" data-a="self:no">Not yet</button></div></div>';
-  }
-  if (ui.micError) {
-    h += '<div class="banner" style="margin-top:12px"><span>🎙️</span><span>' + esc(K.micMessage(ui.micError)) + '</span></div>';
-    h += '<div class="spread" style="justify-content:center;margin-top:4px"><button class="chip" data-a="self:clean">Said it clean</button><button class="chip" data-a="self:no">Not yet</button></div>';
-  }
+  if (ui.micError) h += '<div class="banner" style="margin-top:12px"><span>🎙️</span><span>' + esc(K.micMessage(ui.micError)) + '</span></div>';
+  h += K.selfCard(phrase);
   h += K.scoreCard(L.fb, phrase);
   h += '<div class="spread" style="margin-top:16px;justify-content:space-between"><button class="btn quiet" data-a="skip">Skip this line</button><button class="btn quiet" data-a="talk:' + L.n + '">Restart</button></div>';
   return h;
@@ -818,7 +1031,7 @@ function talkScored(fb) {
   if (!L || L.stage !== 'talk') return;
   var turn = L.day.turns[Math.min(L.ti, L.day.turns.length - 1)];
   var phrase = K.PHRASES[turn.id].p;
-  var clean = fb.self ? fb.self === 'clean' : (fb.score != null ? fb.score >= 65 : true);
+  var clean = fb.score != null ? fb.score >= 65 : (fb.self ? fb.self === 'clean' : true);
   L.fb = fb;
   L.chat.push({ who: 'you', jp: phrase.jp, score: fb.score, self: !!fb.self, verdict: fb.verdict });
   K.srsUpdate(phrase.id, clean ? 'good' : 'again', K.dayNum(K.today()));
@@ -907,6 +1120,7 @@ function callMic() {
 }
 function callScored(C, phrase, sc) {
   var clean = sc.score >= 65;
+  C.coach = sc;
   C.chat.push({ who: 'you', jp: phrase.jp, score: sc.score, verdict: sc.verdict });
   K.srsUpdate(phrase.id, clean ? 'good' : 'again', K.dayNum(K.today()));
   if (clean) C.ti += 1;
@@ -943,6 +1157,13 @@ function viewCall() {
     return h + '</div>';
   }
   h += '<div class="hint">Your line: <b style="opacity:.95">' + esc(phrase.jp) + '</b> — ' + esc(phrase.en) + '</div>';
+  h += K.localLine(phrase);
+  if (C.coach && C.coach.score != null) {
+    h += '<div class="coach small"><div class="row between"><span class="coach-k" style="padding-top:2px">last line</span><b style="font-size:15px">' + C.coach.score + '%</b></div>' +
+      (C.coach.coach && C.coach.coach.fixes && C.coach.coach.fixes[0] ? '<div class="coach-row"><span>' + esc(C.coach.coach.fixes[0]) + '</span></div>' : '') +
+      (C.coach.coach && C.coach.coach.next && C.coach.coach.next[0] ? '<div class="coach-row"><span class="coach-k" style="padding-top:2px">next</span><span>' + esc(C.coach.coach.next[0]) + '</span></div>' : '') + '</div>';
+  }
+  h += K.selfCard(phrase);
   h += '<div class="ctrl"><button class="callmic' + (C.listening ? ' listening' : '') + '" data-a="callmic" aria-label="Talk"><svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M12 3.6a3 3 0 0 1 3 3v5a3 3 0 0 1-6 0v-5a3 3 0 0 1 3-3Z" fill="currentColor" stroke="none"/><path d="M6.6 11.4a5.4 5.4 0 0 0 10.8 0M12 17v3.6"/></svg></button>' +
     '<button class="hang" data-a="endcall" aria-label="End call">✕</button></div>';
   h += '<div class="hint">Scripted call — Koe follows today\'s scene. Tap the mic and answer out loud.</div>';
@@ -951,6 +1172,7 @@ function viewCall() {
 
 K.viewTalk = viewTalk;
 K.talkScored = talkScored;
+K.callScored = callScored;
 K.startCall = startCall;
 K.endCall = endCall;
 K.callMic = callMic;
@@ -1161,8 +1383,10 @@ function viewDrill() {
   var h2 = '<div class="card"><div class="eyebrow" style="margin-top:0">drill · ' + (D.i + 1) + ' of ' + D.list.length + '</div>';
   h2 += '<div class="phrase small" style="margin-top:6px">' + esc(p.jp) + '</div><p class="meaning">' + esc(p.en) + '</p>';
   h2 += '<div class="spread" style="justify-content:center;margin-top:8px"><button class="chip" data-a="say:' + esc(p.kana) + '">🔊 Hear it</button><button class="chip" data-a="slow:' + esc(p.kana) + '">🐢 Slower</button></div>';
+  h2 += K.localLine(p);
+  h2 += K.guideCard(p);
   h2 += K.micButton(S.extra.micMode === 'record' ? 'tap to record' : 'tap and say it');
-  if (ui.recState === 'done' && ui.recUrl) h2 += '<div class="spread" style="justify-content:center"><button class="chip" data-a="play:rec">▶ your voice</button><button class="chip" data-a="play:model:' + esc(p.kana) + '">▶ Koe</button></div>';
+  h2 += K.selfCard(p);
   h2 += K.scoreCard(D.fb, p);
   h2 += '<div class="spread" style="justify-content:space-between;margin-top:14px"><button class="btn quiet" data-a="drill:no">Not yet</button><button class="btn primary" data-a="drill:next">Next</button></div>';
   return h2 + '</div>';
@@ -1182,6 +1406,7 @@ function viewProgress() {
     '<div class="row between" style="margin-top:8px"><span>Deadline</span><b>30 Jan · ' + K.daysToDeadline() + ' days</b></div>' +
     '<div class="row between" style="margin-top:8px"><span>Phrases met</span><b>' + K.metPhrases().length + ' of ' + K.allPhrases().length + '</b></div>' +
     '<div class="row between" style="margin-top:8px"><span>Average accuracy</span><b>' + (avg == null ? '—' : avg + '%') + '</b></div>' +
+    '<div class="row between" style="margin-top:8px"><span>Scored attempts</span><b>' + acc.length + '</b></div>' +
     '<div class="row between" style="margin-top:8px"><span>Coins</span><b>🪙 ' + (S.extra.coins || 0) + '</b></div></div>';
   if (avg != null) h += '<div class="bar" style="margin:0 0 16px"><i style="width:' + Math.min(100, avg) + '%"></i></div>';
   h += '<div class="eyebrow">the 35 days</div><div class="grid35">' + K.DAYS.map(function (d) {
@@ -1367,13 +1592,16 @@ function anyKey() { for (var k in PROVIDERS) { if (getKey(k)) return k; } return
 
 var SYS = [
   'You are Koe, a warm Japanese tutor for a total beginner who is learning for a trip to Japan (she is a native English speaker from Hong Kong).',
-  'Reply in EXACTLY this shape, three lines, nothing else:',
-  'JP: <one short natural Japanese line, beginner level, romaji-free>',
+  'Reply in EXACTLY this shape, five lines, nothing else:',
+  'JP: <one short natural Japanese line, beginner level>',
   'EN: <plain English meaning of that line>',
-  'TIP: <one short practical tip in English, or leave empty>',
+  'ACC: <a number 0-100 for how close her LAST Japanese line was to natural. Empty if she has not spoken Japanese yet>',
+  'PARTS: <mark her last line beat by beat, like su=ok,mi=bad,ma=ok. Empty if she has not spoken>',
+  'TIP: <one accent fix in English: rhythm, a small sound, or a vowel length>',
   'Rules: Japanese must be short (under 12 syllables), polite form, and use words a beginner already meets (greetings, numbers, please/thank you, where is, how much, this/that).',
   'Keep the scene going: react to what she says, ask one simple question back. Never write more than one Japanese line per reply.',
-  'If she writes in English, answer in Japanese and gloss it. If she makes a mistake, put the fix in TIP, kindly and briefly.'
+  'Judge her Japanese honestly but kindly. Japanese is even-timed, so mark a beat bad when she stressed it like English, clipped a long vowel, or dropped the u in desu/masu into a full "oo".',
+  'If she writes in English, answer in Japanese and gloss it.'
 ].join(' ');
 
 function errText(status, body) {
@@ -1536,18 +1764,28 @@ function ask(history, cb) {
 }
 
 function parseReply(text) {
-  var jp = '', en = '', tip = '';
-  text.split(/\n+/).forEach(function (line) {
-    var m = line.match(/^\s*(JP|EN|TIP)\s*:\s*(.*)$/i);
+  var jp = '', en = '', tip = '', acc = null, parts = [];
+  String(text || '').split(/\n+/).forEach(function (line) {
+    var m = line.match(/^\s*(JP|EN|TIP|ACC|PARTS)\s*:\s*(.*)$/i);
     if (m) {
-      if (m[1].toUpperCase() === 'JP') jp = m[2];
-      if (m[1].toUpperCase() === 'EN') en = m[2];
-      if (m[1].toUpperCase() === 'TIP') tip = m[2];
+      var k = m[1].toUpperCase(), v = m[2].trim();
+      if (k === 'JP') jp = v;
+      else if (k === 'EN') en = v;
+      else if (k === 'TIP') tip = v;
+      else if (k === 'ACC') { var n = parseInt(v.replace(/[^0-9]/g, ''), 10); if (!isNaN(n)) acc = Math.max(0, Math.min(100, n)); }
+      else if (k === 'PARTS') {
+        v.split(/[,;]+/).forEach(function (chunk) {
+          var mm = chunk.trim().match(/^([^\s=:]+)\s*[=:]\s*(ok|bad|right|wrong|yes|no|[✓✗])$/i);
+          if (!mm) return;
+          var st = /^(ok|right|yes|✓)$/i.test(mm[2]) ? 'ok' : 'bad';
+          parts.push({ p: mm[1], st: st });
+        });
+      }
     } else if (!jp && /[\u3040-\u30ff\u4e00-\u9fff]/.test(line)) { jp = line.trim(); }
     else if (!en && line.trim()) { en = line.trim(); }
   });
-  if (!jp) jp = text.trim();
-  return { jp: jp.replace(/^["“]|["”]$/g, ''), en: en, tip: tip };
+  if (!jp) jp = String(text || '').trim();
+  return { jp: jp.replace(/^["“]|["”]$/g, ''), en: en, tip: tip, acc: acc, parts: parts };
 }
 
 function listModels(p, key, cb) {
@@ -1669,6 +1907,7 @@ function startLive() {
     chat: [{ who: 'tutor', jp: d.opener.jp, en: d.opener.en }],
     sys: 'You are at ' + d.scenario + '. The learner is practising: ' + d.title + '.'
   };
+  ui.live.msgs.push({ role: 'user', parts: [{ text: ui.live.sys + ' Phrases she is practising: ' + d.phrases.map(function (x) { return x.jp; }).join('; ') + '. Keep every Japanese line short, and always fill ACC, PARTS and TIP.' }] });
   K.render();
   setTimeout(function () { K.Voice.say(d.openerKana, .8); }, 250);
 }
@@ -1688,13 +1927,22 @@ function sendLive(text) {
       K.render(); return;
     }
     var p = parseReply(reply);
-    L.chat.push({ who: 'tutor', jp: p.jp, en: p.en, tip: p.tip });
+    L.chat.push({ who: 'tutor', jp: p.jp, en: p.en, tip: p.tip, acc: p.acc, parts: p.parts });
     L.msgs.push({ role: 'model', parts: [{ text: reply }] });
     K.render();
     if (p.jp) K.Voice.say(p.jp, .8);
   });
 }
 
+function accRow(m) {
+  if ((m.acc == null) && !(m.parts && m.parts.length)) return '';
+  var h = '<div class="accrow">';
+  if (m.acc != null) h += '<span class="pill ' + (m.acc >= 85 ? 'gold' : 'warn') + '">' + m.acc + '% there</span>';
+  if (m.parts && m.parts.length) h += m.parts.map(function (x) {
+    return '<span class="mora ' + (x.st === 'ok' ? 'ok' : 'bad') + '" style="min-width:0;padding:3px 7px"><span class="r">' + esc(x.p) + '</span></span>';
+  }).join('');
+  return h + '</div>';
+}
 function viewLive() {
   var L = ui.live;
   if (!L) return K.header();
@@ -1703,7 +1951,7 @@ function viewLive() {
   h += '<div class="row between" style="margin:0 0 8px"><button class="btn ghost" data-a="live:end">← Back</button><span class="pill">' + (key ? 'live · ' + esc(provDef(p).label) : 'needs a key') + '</span></div>';
   h += '<div class="eyebrow">live tutor · ' + esc(L.day.scenario) + '</div>';
   h += '<div class="card"><div class="chat">' + L.chat.map(function (m) {
-    if (m.who === 'tutor') return '<div class="bub tutor"><span class="tag">Koe</span><span class="jp">' + esc(m.jp) + '</span>' + (m.en ? '<span class="en">' + esc(m.en) + '</span>' : '') + (m.tip ? '<span class="en" style="opacity:.9">💡 ' + esc(m.tip) + '</span>' : '') + '</div>';
+    if (m.who === 'tutor') return '<div class="bub tutor"><span class="tag">Koe</span><span class="jp">' + esc(m.jp) + '</span>' + (m.en ? '<span class="en">' + esc(m.en) + '</span>' : '') + (m.tip ? '<span class="en" style="opacity:.9">💡 ' + esc(m.tip) + '</span>' : '') + accRow(m) + '</div>';
     return '<div class="bub you"><span class="tag">you</span><span class="jp">' + esc(m.jp) + '</span></div>';
   }).join('') + (L.busy ? '<div class="typing">Koe is thinking…</div>' : '') + '</div></div>';
   if (L.err) h += '<div class="banner"><span>⚠️</span><span>' + esc(L.err) + '</span></div>';
