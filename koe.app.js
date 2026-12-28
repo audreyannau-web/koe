@@ -1159,7 +1159,7 @@ function viewCall() {
   h += '<div class="hint">Your line: <b style="opacity:.95">' + esc(phrase.jp) + '</b> — ' + esc(phrase.en) + '</div>';
   h += K.localLine(phrase);
   if (C.coach && C.coach.score != null) {
-    h += '<div class="coach small"><div class="row between"><span class="coach-k" style="padding-top:2px">last line</span><b style="font-size:15px">' + C.coach.score + '%</b></div>' +
+    h += '<div class="coach small"><div class="row between"><span class="coach-k" style="padding-top:2px">last line</span><b style="font-size:16px;color:var(--ink)">' + C.coach.score + '%</b></div>' +
       (C.coach.coach && C.coach.coach.fixes && C.coach.coach.fixes[0] ? '<div class="coach-row"><span>' + esc(C.coach.coach.fixes[0]) + '</span></div>' : '') +
       (C.coach.coach && C.coach.coach.next && C.coach.coach.next[0] ? '<div class="coach-row"><span class="coach-k" style="padding-top:2px">next</span><span>' + esc(C.coach.coach.next[0]) + '</span></div>' : '') + '</div>';
   }
