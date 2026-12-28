@@ -1502,22 +1502,35 @@ function ask(history, cb) {
   var p = prov(), key = getKey(p);
   if (!key) { cb('nokey', null); return; }
   var list = [modelFor(p)].concat(provDef(p).fallbacks.filter(function (m) { return m !== modelFor(p); }));
-  var i = 0, last = null, busy = false;
+  var i = 0, busy = 0, other = 0;
   var next = function () {
     if (i >= list.length) {
-      if (busy) cb('Every free model is busy right now (they are shared with everyone). Give it a minute and try again.', null);
+      if (busy && !other) cb('Every free model is busy right now (they are shared with everyone). Give it a minute and try again.', null);
+      else if (busy) cb('The free models are busy or did not answer just now. Give it a minute and try again.', null);
       else cb('No model answered just now. Open settings, tap Test it to switch models, then try again.', null);
       return;
     }
-    var m = list[i++];
-    var done = function (err, txt) {
-      if (err && err.status === 429) busy = true;
-      if (err && err.model) { last = err; next(); return; }
-      if (err) { cb(err.msg || 'Request failed.', null); return; }
-      cb(null, txt);
+    var m = list[i++], tries = 0;
+    var give = function (err) {
+      if (err && err.status === 429) busy++; else other++;
+      next();
     };
-    if (p === 'gemini') callGemini(key, m, history, done);
-    else callOpenAI(p, key, m, history, done);
+    var attempt = function () {
+      tries++;
+      var done = function (err, txt) {
+        if (err) {
+          // a momentary "busy" often clears in a second: try the same model once more before moving on
+          if (err.status === 429 && tries < 2) { setTimeout(attempt, 1300); return; }
+          if (err.model) { give(err); return; }
+          cb(err.msg || 'Request failed.', null);
+          return;
+        }
+        cb(null, txt);
+      };
+      if (p === 'gemini') callGemini(key, m, history, done);
+      else callOpenAI(p, key, m, history, done);
+    };
+    attempt();
   };
   next();
 }
@@ -1602,28 +1615,37 @@ function testKey(cb) {
     });
     if (!list.length && picked) list.push(picked);
     var hist = [{ role: 'user', parts: [{ text: 'Say hello to me in Japanese.' }] }];
-    var i = 0, last = null, busy = false;
+    var i = 0, busy = 0, other = 0, dead = null;
     var next = function () {
       if (i >= list.length) {
-        if (last && (last.status === 401 || last.status === 403 || last.status === 402)) { cb('Did not work: ' + (last.msg || last)); return; }
-        if (busy) { cb('Your key works, but every free model is busy right now (they are shared). Wait a minute and tap Test it again.'); return; }
-        cb('The key was read, but no free model answered (' + ((last && last.msg) || 'empty reply') + '). Tap Test it again in a minute.');
+        if (dead) { cb('Did not work: ' + (dead.msg || dead)); return; }
+        if (busy && !other) { cb('Your key works, but every free model is busy right now (they are shared). Wait a minute and tap Test it again.'); return; }
+        cb('The key was read, but the free models are busy or did not answer. Tap Test it again in a minute.');
         return;
       }
-      var model = list[i++];
-      var done = function (e2, txt) {
-        if (e2) {
-          if (e2.status === 429) busy = true;
-          last = e2;
-          if (e2.model) { next(); return; }
-          cb('Did not work: ' + (e2.msg || e2));
-          return;
-        }
-        setModel(model, p);
-        cb(null, 'Working — ' + provDef(p).full + ' · ' + model + '. Koe says: ' + parseReply(txt).jp);
+      var model = list[i++], tries = 0;
+      var give = function (e2) {
+        if (e2 && e2.status === 429) busy++; else other++;
+        next();
       };
-      if (p === 'gemini') callGemini(key, model, hist, done);
-      else callOpenAI(p, key, model, hist, done);
+      var attempt = function () {
+        tries++;
+        var done = function (e2, txt) {
+          if (e2) {
+            if (e2.status === 401 || e2.status === 403 || e2.status === 402) { dead = e2; give(e2); return; }
+            if (e2.status === 429 && tries < 2) { setTimeout(attempt, 1300); return; }
+            if (e2.model) { give(e2); return; }
+            other++;
+            cb('Did not work: ' + (e2.msg || e2));
+            return;
+          }
+          setModel(model, p);
+          cb(null, 'Working — ' + provDef(p).full + ' · ' + model + '. Koe says: ' + parseReply(txt).jp);
+        };
+        if (p === 'gemini') callGemini(key, model, hist, done);
+        else callOpenAI(p, key, model, hist, done);
+      };
+      attempt();
     };
     next();
   });
