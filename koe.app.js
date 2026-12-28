@@ -1550,7 +1550,10 @@ function testKey(cb) {
     var model = m || modelFor(p);
     var hist = [{ role: 'user', parts: [{ text: 'Say hello to me in Japanese.' }] }];
     var done = function (e2, txt) {
-      if (e2) { cb('The key was read, but the model did not answer: ' + (e2.msg || e2)); return; }
+      if (e2) {
+        if (e2.status === 401 || e2.status === 403 || e2.status === 402) { cb('Did not work: ' + (e2.msg || e2)); return; }
+        cb('The key was read, but the model did not answer: ' + (e2.msg || e2)); return;
+      }
       cb(null, 'Working — ' + provDef(p).full + ' · ' + model + '. Koe says: ' + parseReply(txt).jp);
     };
     if (p === 'gemini') callGemini(key, model, hist, done);
@@ -1559,6 +1562,16 @@ function testKey(cb) {
 }
 
 function startLive() {
+  if (!getKey(prov())) {
+    var other = anyKey();
+    if (other) { S.extra.provider = other; K.saveExtra(); }
+    else {
+      ui.view = 'settings';
+      ui.keyMsg = 'Pick a provider, paste a free key, then tap Test it. The live tutor switches on by itself.';
+      K.render();
+      return;
+    }
+  }
   var d = K.dayData(K.nextDay());
   ui.view = 'live';
   ui.live = {
